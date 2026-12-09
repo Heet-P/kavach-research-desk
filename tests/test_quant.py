@@ -64,3 +64,22 @@ def test_order_risk_checks():
     assert quant.check_order("SELL", "C", 2, px, {"C": 2}, cash, sec) is None
     assert "at least 1" in quant.check_order("BUY", "C", 0, px, {}, cash, sec)
     assert "cash" in quant.check_order("BUY", "C", 10, px, {}, 100.0, sec)
+
+
+def test_backtest_has_no_lookahead_and_scores_correctly():
+    idx = pd.date_range("2020-01-01", periods=800, freq="B")
+    bench = pd.Series(np.linspace(100, 110, 800), idx)
+    stock = pd.Series(np.linspace(100, 300, 800), idx)  # always beats the benchmark
+    pairs = quant.backtest(stock, bench)
+    assert pairs and all(y == 1 for _, y in pairs)
+    assert all(p > 0.5 for p, _ in pairs)  # learned from the past only, and the past says "outperforms"
+    assert quant.brier(pairs) < 0.25  # better than a coin flip on a persistent pattern
+    # changing prices AFTER the last decision date must not change any forecast (no look-ahead)
+    tampered = stock.copy()
+    tampered.iloc[-5:] = 1.0
+    assert [p for p, _ in quant.backtest(tampered, bench)][:-1] == [p for p, _ in pairs][:-1]
+
+
+def test_brier_reference_points():
+    assert quant.brier([(0.5, 1), (0.5, 0)]) == 0.25
+    assert quant.brier([(1.0, 1), (0.0, 0)]) == 0.0

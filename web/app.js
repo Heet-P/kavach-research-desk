@@ -167,6 +167,10 @@ function forecastView(a) {
       h("span", {}, `${a.rejected.length} unsupported claims blocked`),
       a.guardrail_hits ? h("span", {}, `${a.guardrail_hits} promissory sentences removed`) : null),
     h("p", { class: "hint" }, v.adjustment_reason),
+    state.data.backtest?.brier != null ? h("p", { class: "hint" },
+      `Calibration check: in a walk-forward test on 5 years of NSE data, the history-only forecast scored a Brier of ${state.data.backtest.brier.toFixed(3)} ` +
+      `over ${state.data.backtest.n} past 4-week forecasts (a coin flip scores 0.250, lower is better). History alone has almost no edge, ` +
+      `so it is weighted lightly and the forecast moves only on verified evidence.`) : null,
   ];
   if (a.previous_probability != null) {
     const d = a.probability - a.previous_probability;
@@ -360,6 +364,7 @@ function renderFeed() {
   const rank = { quarantined: 0, unverified: 1, ok: 2 };
   items.sort((a, b) => (a.kind === "user" ? 0 : 1) - (b.kind === "user" ? 0 : 1) || rank[a.status] - rank[b.status] || a.trust - b.trust);
   $("#feed").replaceChildren(...items.map(feedItem));
+  state.fresh = null; // animate a newly added item once, not on every later re-render
 }
 
 $("#add").addEventListener("submit", async (e) => {

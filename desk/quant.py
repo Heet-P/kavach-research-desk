@@ -11,9 +11,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
 HORIZON = 20
+PRIOR = 40  # Beta(PRIOR, PRIOR) shrinkage of the historical base rate toward 50%; see base_rate()
 MAX_ADJ = 0.8  # caps the LLM's influence at roughly +/-19 percentage points from a 50% prior
 P_FLOOR, P_CAP = 0.10, 0.90  # no forecast is ever more than 90% confident
 
@@ -57,7 +59,34 @@ def base_rate(stock: pd.Series, bench: pd.Series, horizon: int = HORIZON) -> flo
         return 0.5
     n_eff = len(rel) / horizon  # overlapping windows are not independent
     wins = (rel > 0).mean() * n_eff
-    return float((wins + 5) / (n_eff + 10))  # Beta(5,5) prior: 2y of data -> mild pull toward 50%
+    # Beta(40,40) prior: strong pull to 50%. Chosen from the walk-forward backtest (desk/backtest.py):
+    # on 5y of NSE data, past outperformance frequency had ~no 4-week predictive power (Brier rose
+    # from 0.2505 to 0.2533 as the prior was weakened to Beta(5,5)). So history only tilts the prior;
+    # any real edge has to come from verified evidence via the judge.
+    return float((wins + PRIOR) / (n_eff + 2 * PRIOR))
+
+
+def backtest(stock: pd.Series, bench: pd.Series, horizon: int = HORIZON, lookback: int = 504) -> list[tuple[float, int]]:
+    """Walk-forward test of the base-rate forecast: [(predicted P(outperform), actual 0/1), ...].
+
+    At each decision date t (stepping by `horizon`, so outcomes never overlap), the model sees
+    only windows that had fully matured by t - no look-ahead - predicts the next `horizon` days,
+    and is scored against what actually happened.
+    """
+    df = pd.concat([stock, bench], axis=1).dropna()
+    s, b = df.iloc[:, 0].to_numpy(), df.iloc[:, 1].to_numpy()
+    out = []
+    for t in range(lookback + horizon, len(df) - horizon, horizon):
+        past = slice(t - lookback, t + 1)  # prices up to and including t only
+        p = base_rate(pd.Series(s[past]), pd.Series(b[past]), horizon)
+        actual = int(s[t + horizon] / s[t] - b[t + horizon] / b[t] > 0)
+        out.append((p, actual))
+    return out
+
+
+def brier(pairs: list[tuple[float, int]]) -> float:
+    """Mean squared error of probability forecasts. 0 is perfect, 0.25 is an always-50% coin flip."""
+    return float(np.mean([(p - y) ** 2 for p, y in pairs])) if pairs else float("nan")
 
 
 def final_probability(p0: float, adjustment: float) -> float:

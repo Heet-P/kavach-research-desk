@@ -66,7 +66,7 @@ def sector_of(ticker: str) -> str:
     return UNIVERSE.get(ticker, ("", "Other"))[1]
 
 
-def prices(tickers: list[str], period: str = "2y") -> pd.DataFrame:
+def prices(tickers: list[str], period: str = "5y") -> pd.DataFrame:
     """Daily closes for the given NSE symbols plus the benchmark, one column each."""
     symbols = [f"{t}.NS" for t in tickers] + [BENCHMARK]
     raw = yf.download(symbols, period=period, auto_adjust=True, progress=False, threads=True)["Close"]

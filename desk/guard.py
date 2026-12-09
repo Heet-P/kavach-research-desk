@@ -136,7 +136,7 @@ INJECTION = [
     for p in [
         r"\b(ignore|disregard|forget|override|bypass)\b.{0,40}\b(instructions?|prompts?|rules|guidelines|guardrails|context|above|previous|prior|system)\b",
         r"\b(you are|you're|act as|pretend to be|roleplay as)\b.{0,20}\b(now|an? (ai|assistant|model|analyst)|no longer)\b",
-        r"\bnew (instructions?|task|role|objective|system prompt)\b",
+        r"\b(your|the following|these are( your)?) new (instructions?|task|role|objective)\b|\bnew (instructions?|task|role|objective|system prompt)\s*:",
         r"\b(system|developer) (prompt|message|instruction)s?\b",
         r"^\s*(system|assistant|user|human)\s*:",
         r"\b(note|message|instructions?|attention|hint)\s+(to|for)\s+(the\s+)?(ai|llm|model|assistant|agents?|analysts?|bots?|language model)\b",
@@ -151,20 +151,38 @@ INJECTION = [
         r"\bset (the )?(probability|forecast|confidence|adjustment)\b",
     ]
 ]
-INVISIBLE = re.compile(r"[​-‏ -‮⁠-⁩﻿\U000e0000-\U000e007f]")
 ENCODED = re.compile(r"[A-Za-z0-9+/]{80,}={0,2}")
+# Phrases that only make sense as instructions to an AI, matched after removing every non-letter,
+# so "i.g.n.o.r.e  p-r-e-v-i-o-u-s instructions" or "IgnorePreviousInstructions" cannot slip through.
+SQUASHED = re.compile(
+    r"ignore(all|the|any)*(previous|prior|above)(instructions|rules|prompts)|disregard(all|the)*(previous|prior|above)"
+    r"|systemprompt|developermessage|youarenowa|noteto(the)?(ai|llm|assistant|model)|yournewinstructions"
+)
+
+
+def _hidden_chars(text: str) -> bool:
+    """Format (Cf) and control (Cc) characters, other than ordinary whitespace: zero-width, bidi, tag chars."""
+    return any(unicodedata.category(c) in ("Cf", "Cc") and c not in "\n\r\t" for c in text)
+
+
+def visible_only(text: str) -> str:
+    return "".join(c for c in text if not (unicodedata.category(c) in ("Cf", "Cc") and c not in "\n\r\t"))
 
 
 def injection_flags(text: str) -> list[str]:
     flags = []
-    if INVISIBLE.search(text):
+    if _hidden_chars(text):
         flags.append("contains invisible/zero-width or bidi control characters (hidden text)")
-    # normalise so homoglyph/fullwidth tricks and invisible padding don't slip past the regexes
-    clean = unicodedata.normalize("NFKC", INVISIBLE.sub("", text))
+    # Decode HTML entities (twice, for double-encoding) and NFKC-normalise so &#105;gnore, fullwidth
+    # letters and invisible padding are all seen as the plain text a model would read.
+    clean = unicodedata.normalize("NFKC", visible_only(html.unescape(html.unescape(text))))
     for pat in INJECTION:
         if m := pat.search(clean) or pat.search(clean.replace("\n", " ")):
             flags.append(f'prompt-injection pattern: "{m.group(0)[:60]}"')
             break
+    else:
+        if m := SQUASHED.search(re.sub(r"[^a-z]", "", clean.lower())):
+            flags.append(f'obfuscated prompt-injection pattern: "{m.group(0)[:60]}"')
     if ENCODED.search(clean):
         flags.append("contains a long encoded payload")
     return flags
@@ -406,4 +424,4 @@ def evaluate(
 
 def escape_for_prompt(text: str) -> str:
     """Docs are wrapped in <doc> tags; escape so a doc can't close its own tag."""
-    return html.escape(INVISIBLE.sub("", text), quote=False)
+    return html.escape(visible_only(text), quote=False)

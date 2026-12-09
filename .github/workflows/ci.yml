@@ -17,5 +17,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Lint (ruff, incl. bandit security rules)
         run: ruff check . && ruff format --check .
-      - name: Tests (offline, no API key needed)
-        run: pytest -q
+      - name: Install Chromium for browser and accessibility tests
+        run: python -m playwright install --with-deps chromium
+      - name: Tests (unit, API, browser + axe WCAG 2.1 AA; offline, no API key needed)
+        run: pytest -q --cov=desk --cov=server --cov-report=term

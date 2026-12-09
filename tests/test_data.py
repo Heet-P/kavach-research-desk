@@ -92,3 +92,61 @@ def test_rbi_keeps_monetary_policy_and_skips_routine_notices(monkeypatch):
     monkeypatch.setattr(data, "feed", lambda name: items)
     docs = data.rbi_docs()
     assert len(docs) == 1 and "Monetary Policy" in docs[0].title and docs[0].ticker == "MACRO"
+
+
+def _px(n=1300):
+    import numpy as np
+    import pandas as pd
+
+    idx = pd.date_range("2021-01-01", periods=n, freq="B")
+    rng = np.random.default_rng(3)
+    cols = list(data.UNIVERSE) + ["NIFTY"]
+    return pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.01, (n, len(cols))), axis=0)), index=idx, columns=cols)
+
+
+def test_market_doc_sentences_are_computed_and_citable():
+    from desk.cite import quote_in
+
+    px = _px()
+    d = data.market_doc("SBIN", px)
+    assert d.trust == 1 and d.kind == "market_data" and len(d.text.splitlines()) == 7
+    last = f"{px['SBIN'].iloc[-1]:,.2f}"
+    assert last in d.text and quote_in(f"SBIN closed at Rs {last}", d.text)
+    assert "NIFTY 50" in data.macro_doc(px).text
+
+
+def test_backtest_report_covers_every_stock():
+    from desk import backtest
+
+    rows = backtest.run(_px())
+    assert set(rows) == set(data.UNIVERSE) | {"ALL"}
+    brier, n, hit = rows["ALL"]
+    assert n > 100 and 0 < brier < 0.5 and 0 <= hit <= 1
+
+
+def test_google_news_parsing_strips_publisher_suffix(monkeypatch):
+    xml = (
+        b"<rss><channel><item><title>SBI profit jumps 20% - Mint</title><link>https://news.google.com/x</link>"
+        b"<pubDate>Wed, 09 Dec 2026 10:00:00 GMT</pubDate><source url='https://www.livemint.com'>Mint</source></item></channel></rss>"
+    )
+
+    class R:
+        def read(self, *a):
+            return xml
+
+    monkeypatch.setattr(data.urllib.request, "urlopen", lambda *a, **k: R())
+    item = data.google_news("SBI")[0]
+    assert item["title"] == "SBI profit jumps 20%" and item["domain"] == "www.livemint.com"
+    assert trust_for(item["source"], "https://" + item["domain"]) == 2
+
+
+def test_hostile_xml_is_refused_not_expanded(monkeypatch):
+    bomb = b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;">]><rss><channel><item><title>&b;</title></item></channel></rss>'
+
+    class R:
+        def read(self, *a):
+            return bomb
+
+    monkeypatch.setattr(data.urllib.request, "urlopen", lambda *a, **k: R())
+    data._feeds.pop("SEBI", None)
+    assert data.feed("SEBI") == [] and data.SOURCE_STATUS["SEBI"] == "unavailable"  # defusedxml rejects entities

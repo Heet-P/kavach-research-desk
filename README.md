@@ -68,28 +68,24 @@ The new part, the AI research desk, sits under the chart. Users learn only that 
 
 ## Architecture
 
-```
-Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
-                 \                         /
-                  ▼                       ▼
-            ┌──────────── FIREWALL (guard.py) ────────────┐
-            │ injection · hype · trust tier · URL check ·   │
-            │ verify-first (live corroboration) · LLM 2nd op│
-            └───────────────┬───────────────────────────────┘
-               ok docs only │ (escaped, wrapped as untrusted <doc>)
-          ┌─────────────────┼─────────────────┐
-          ▼                 ▼                 ▼
-        BULL              BEAR             SKEPTIC        round 1 (parallel)
-          └──── cite.verify each claim ───────┘
-          ▼                 ▼                 ▼
-        rebuttal         rebuttal          rebuttal       round 2 (verified claims only)
-          └──────────────── cite.verify ──────┘
-                            ▼
-                 JUDGE + quant base rate → bounded adjustment → p (10–90%)
-                            ▼
-          RISK ENGINE (sizing · caps · 5 stress tests · drawdown ≤ 15%)
-                            ▼
-          EXPLAINER (English · हिन्दी · glossary · voice) + guardrail filter
+```mermaid
+flowchart TD
+  subgraph Sources[Live sources]
+    Y[Yahoo Finance prices, fundamentals]
+    O[NSE filings, RBI, SEBI RSS]
+    M[ET, Mint, Google News]
+    U[Judge-added text, URL, PDF, HTML]
+  end
+  Sources --> FW[Firewall: injection, hype, trust tier, URL check, verify-first, LLM 2nd opinion]
+  FW -- quarantined or unverified: never reaches a model --> Q[(Quarantine shown to user)]
+  FW -- ok docs, escaped as untrusted --> D1[Bull, Bear, Skeptic: round 1]
+  D1 --> V1{Citation verifier in code}
+  V1 -- verified claims only --> D2[Rebuttals: round 2]
+  D2 --> V2{Citation verifier}
+  V2 --> J[Judge: bounded log-odds shift from the backtested base rate]
+  J --> R[Risk engine: caps, 5 stress tests, drawdown halt]
+  J --> E[Explainer: English, Hindi, voice + guardrail filter]
+  R --> P[Paper portfolio and risk-checked paper orders]
 ```
 
 | Module | Responsibility | LLM? |
@@ -111,13 +107,17 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 - A live **cost meter** (calls and tokens) sits in the header.
 
 ### Security
-- **Untrusted text:** quarantined text never reaches a model. The frontend never uses `innerHTML` for data. A strict **Content-Security-Policy** (`script-src 'self'`, no inline styles or scripts) is set, along with `nosniff` and `no-referrer`.
+- **Untrusted text:** quarantined text never reaches a model. The frontend never uses `innerHTML` for data. A strict **Content-Security-Policy** is set: `script-src 'self'` (no inline or third-party scripts), the chart library's single fixed stylesheet is allowed by its exact hash, and `frame-ancestors 'none'`. Also set: `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, a restrictive `Permissions-Policy`, and `Cache-Control: no-store` on the API.
+- **Injection scanning sees what a model would see:** HTML entities are decoded (twice), text is Unicode-NFKC-normalised, and invisible format and control characters are stripped. Separator-split phrases (`i.g.n.o.r.e`) are caught. Hidden HTML, HTML comments and **PDF metadata** are scanned as hidden text.
+- **Strict contracts:** unknown JSON fields are rejected, so a client can't slip in its own fill price. Bodies over 6 MB are refused before parsing, and malformed PDFs return 422 rather than crashing.
 - **SSRF:** user-supplied URLs are fetched only if every resolved IP is public. Localhost, private ranges and cloud metadata are blocked, and every redirect hop is re-checked.
 - **Rate limiting:** every write endpoint (feed, analysis, orders, drill) has a per-IP sliding-window limit. It's keyed by address, so rotating session IDs doesn't get around it. A daily LLM-call cap backs it up.
 - **Safe parsing:** all XML from the network goes through `defusedxml`, so a compromised feed can't use entity expansion or external entities. HTML is reduced to visible text before use.
 - **Input limits:** inputs are validated at the boundary (ticker allow-list, length limits, a session-ID pattern). Uploads are capped at 5 MB and must be `.txt`, `.md`, `.html` or `.pdf`.
 - **Isolation:** each browser session has its own feed and history, so concurrent judges never see each other's items. Sessions are evicted least-recently-used.
 - **Secrets:** the API key is read from the environment only and is never sent to the browser. The container runs as a non-root user.
+
+**Threat model, briefly.** Attacker inputs are anything in the feed (judge-added items, compromised or spoofed news), browser requests, and uploaded files. The assets to protect are the integrity of the forecast, the API credit, and the server itself. Defences are listed above. **Not claimed:** no penetration test or formal audit. Rate limits and the call cap reduce abuse but don't guarantee protection against denial of service. Sessions are anonymous and in-memory, so don't put confidential data in.
 
 ---
 
@@ -127,14 +127,21 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 pip install -r requirements-dev.txt   # runtime deps + pytest, ruff
 cp .env.example .env              # add your free key: https://aistudio.google.com/apikey
 uvicorn server:app --port 8080     # open http://localhost:8080
-python -m pytest -q                # 56 tests, no network or key needed
+python -m playwright install chromium   # once, for the browser + accessibility tests
+python -m pytest -q                # 80 tests, offline, no key needed
 ruff check . && ruff format --check .   # lint (incl. bandit security rules) + format
 ```
 Or use Docker: `docker build -t kavach . && docker run -p 8080:8080 -e GEMINI_API_KEY=... kavach`.
 Without a key, the firewall, drill, live data and portfolio (on base rates) all still work. API docs are at `/api/docs`.
 
 ## Tests
-CI runs `ruff` (pyflakes, bugbear, bandit security rules, import order) and the full test suite on every push. `tests/` covers all three Market Shock scenarios, hidden HTML and zero-width injection, coordinated hype, independent corroboration, URL-over-name trust, fabricated quotes and hallucinated numbers, the rule that hallucinations never reach later rounds, the rule that the Judge can't move the probability without verified evidence, every portfolio limit including forced de-risking, and the promissory-language filter. The LLM is mocked, so tests are deterministic.
+**80 tests, 87% line coverage, zero lint findings.** Full measured results are in [TEST_REPORT.md](TEST_REPORT.md). CI ([workflow](.github/workflows/ci.yml)) runs on every push: `ruff` (including bandit security rules), the format check, unit and API tests, and **real-Chromium browser tests with axe-core WCAG 2.1 A/AA audits**. The LLM, market data and feeds are stubbed, so the suite is deterministic and needs no key.
+
+## Forecast calibration
+`python -m desk.backtest` runs a **walk-forward backtest** on 5 years of NSE data: 420 non-overlapping 4-week forecasts. At each date the model sees only outcomes that had already matured, and a test proves there's no look-ahead. The history-only forecast scores **Brier 0.2505 against 0.2500 for a coin flip**. In other words, a stock's past habit of beating the index tells you almost nothing about the next 4 weeks. Kavach therefore weights history lightly (Beta(40,40) shrinkage). Any confident view has to come from verified evidence, capped at ±0.8 log-odds and clipped to 10–90%. The app shows this number next to every forecast. LLM-adjusted forecasts depend on that day's news, so instead of a backtest they go into a ledger and are scored when they resolve.
+
+## Accessibility
+Semantic landmarks, a keyboard skip link, visible focus, native labels, live regions for streaming status, 44 px touch targets, reduced-motion support, and `light-dark()` themes that follow the system setting. Colours were contrast-checked (≥ 4.5:1) in **both** themes. Automated **axe-core WCAG 2.1 A/AA audits report zero violations** across all six views, light and dark modes, a 360 px phone layout, the order ticket, and the poisoned-document flow. There's been no manual screen-reader audit yet.
 
 ## Data sources
 All free and public. Every source is shown live in the app, with a green or red health dot under **Live feed**.
@@ -156,11 +163,12 @@ Every claim in the app links to the exact document, publisher, trust tier, date 
 
 ## Models and tools used (disclosure)
 - **LLM:** Google **Gemini** via the `google-genai` SDK. **Gemini 3.8 Flash** (`gemini-3.8-flash`) runs the Bull, Bear and Skeptic agents, the Judge, the Explainer and the semantic firewall check. The newest model is discovered automatically. Override with `GEMINI_MODEL`, or give the Judge a stronger model with `GEMINI_JUDGE_MODEL`.
-- **AI coding assistant:** this project was built with **Claude Code (Anthropic)** as a pair-programming assistant, as permitted by the hackathon rules.
+- **AI coding assistant:** this project was built with **Claude Code (Anthropic)** as a pair-programming assistant, as permitted by the hackathon rules. Details: [AI_DISCLOSURE.md](AI_DISCLOSURE.md). Demo walkthrough: [DEMO_SCRIPT.md](DEMO_SCRIPT.md).
 - **Charts:** [TradingView Lightweight Charts](https://github.com/tradingview/lightweight-charts) v4.2.3 (Apache-2.0), served locally.
 - **Libraries:** FastAPI, uvicorn, yfinance, pandas, numpy, pydantic, pypdf, pytest. The frontend uses no framework. Fonts are IBM Plex Sans and IBM Plex Sans Devanagari (Google Fonts).
 
 ## Limitations (honest)
 - The rate-shock sector sensitivities are documented assumptions, not fitted values. The next step would be regressing on past MPC surprise days.
-- Forecast calibration (Brier score) can only be measured once ledger forecasts resolve, 4 weeks after they're made.
+- The history-only forecast is backtested (it's about as good as a coin flip, as reported above). The LLM-adjusted forecast can only be scored once ledger forecasts resolve, 4 weeks after they're made.
+- The keyword sentiment score is a transparent heuristic, not a trained model. NSE's announcements feed covers only about the last day, so most stocks have no filings on a given day.
 - Some official sites block automated fetches. When that happens, an item claiming an official URL is treated as unverified. This is deliberately conservative.
