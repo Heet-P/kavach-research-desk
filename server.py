@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,6 +35,7 @@ from desk import data, guard, quant
 from desk.agents import DISCLAIMER, Analysis, analyse, semantic_check
 from desk.models import Doc
 
+load_dotenv()  # local dev: read GEMINI_API_KEY from .env (gitignored); real env vars win
 WEB = Path(__file__).parent / "web"
 TICKERS = list(data.UNIVERSE)
 Target = Literal[tuple(["MACRO", *TICKERS])]  # type: ignore[valid-type]

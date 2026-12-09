@@ -104,7 +104,7 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 
 ```bash
 pip install -r requirements.txt
-export GEMINI_API_KEY=...          # free key: https://aistudio.google.com/apikey
+cp .env.example .env              # add your free key: https://aistudio.google.com/apikey
 uvicorn server:app --port 8080     # open http://localhost:8080
 python -m pytest -q                # 41 tests, no network or key needed
 ```

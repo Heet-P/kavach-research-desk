@@ -1,6 +1,7 @@
 fastapi==0.128.7
 uvicorn==0.40.0
 python-multipart
+python-dotenv
 yfinance==1.8.0
 google-genai==3.8.0
 pydantic==2.14.4
