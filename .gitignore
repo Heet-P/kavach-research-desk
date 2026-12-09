@@ -9,3 +9,5 @@ __pycache__/
 # local
 *.pdf
 .playwright-mcp/
+.coverage
+htmlcov/
