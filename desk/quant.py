@@ -1,0 +1,124 @@
+"""Deterministic maths: forecast calibration, position sizing, risk limits, stress tests.
+
+The LLM never sizes positions and never picks a probability from thin air:
+  p_final = sigmoid( logit(base_rate) + clamp(llm_adjustment, -0.8, 0.8) ), clipped to [0.10, 0.90]
+where base_rate is the empirical frequency of this stock beating NIFTY 50 over
+20-trading-day windows, shrunk toward 50% by the number of independent windows.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+HORIZON = 20
+MAX_ADJ = 0.8  # caps the LLM's influence at roughly +/-19 percentage points from a 50% prior
+P_FLOOR, P_CAP = 0.10, 0.90  # no forecast is ever more than 90% confident
+
+# Risk limits (paper portfolio)
+CAPITAL = 1_000_000  # Rs 10 lakh notional
+MAX_POSITION = 0.10
+MAX_SECTOR = 0.25
+MAX_GROSS = 0.90  # always keep >=10% cash
+MAX_DRAWDOWN = 0.15  # no stress scenario or historical replay may lose more than this
+MIN_EDGE_P = 0.55  # only hold names we think beat the index with >=55% probability
+
+# Sector moves for a +50bp surprise RBI repo hike. ponytail: hand-set, documented
+# assumptions (rate-sensitive lenders/realty hit hardest, IT/pharma insulated);
+# upgrade path: regress sector returns on past MPC surprise days.
+RATE_SHOCK = {"Banks": -0.04, "NBFC": -0.08, "Realty": -0.10, "Auto": -0.05, "FMCG": -0.02,
+              "Energy": -0.03, "IT": 0.0, "Pharma": -0.01, "Other": -0.04}
+
+
+def logit(p: float) -> float:
+    return math.log(p / (1 - p))
+
+
+def sigmoid(x: float) -> float:
+    return 1 / (1 + math.exp(-x))
+
+
+def base_rate(stock: pd.Series, bench: pd.Series, horizon: int = HORIZON) -> float:
+    """P(stock beats benchmark over `horizon` days), empirical, shrunk to 0.5 by sample size."""
+    df = pd.concat([stock, bench], axis=1).dropna()
+    rel = (df.iloc[:, 0].pct_change(horizon) - df.iloc[:, 1].pct_change(horizon)).dropna()
+    if rel.empty:
+        return 0.5
+    n_eff = len(rel) / horizon  # overlapping windows are not independent
+    wins = (rel > 0).mean() * n_eff
+    return float((wins + 5) / (n_eff + 10))  # Beta(5,5) prior: 2y of data -> mild pull toward 50%
+
+
+def final_probability(p0: float, adjustment: float) -> float:
+    adj = max(-MAX_ADJ, min(MAX_ADJ, adjustment))
+    return min(P_CAP, max(P_FLOOR, sigmoid(logit(p0) + adj)))
+
+
+@dataclass
+class Portfolio:
+    weights: dict[str, float]
+    stress: dict[str, float]  # scenario -> portfolio return
+    scale: float  # gross-exposure multiplier applied to satisfy the drawdown limit
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def cash(self) -> float:
+        return 1 - sum(self.weights.values())
+
+
+def _apply_sector_cap(w: dict[str, float], sectors: dict[str, str]) -> dict[str, float]:
+    out = dict(w)
+    for sec in set(sectors.values()):
+        names = [t for t in out if sectors[t] == sec]
+        total = sum(out[t] for t in names)
+        if total > MAX_SECTOR:
+            for t in names:
+                out[t] *= MAX_SECTOR / total
+    return out
+
+
+def stress_returns(w: dict[str, float], sectors: dict[str, str], betas: dict[str, float],
+                   rets: pd.DataFrame) -> dict[str, float]:
+    if not w:
+        return {}
+    biggest = max(w, key=w.get)
+    port = (rets[list(w)] * pd.Series(w)).sum(axis=1)
+    wealth = (1 + port).cumprod()
+    return {
+        "Market falls 10% (beta-scaled)": sum(wt * betas.get(t, 1.0) * -0.10 for t, wt in w.items()),
+        "Surprise +50bp RBI rate hike": sum(wt * RATE_SHOCK.get(sectors[t], -0.04) for t, wt in w.items()),
+        f"{biggest} gaps down 30%": w[biggest] * -0.30,
+        "Worst 20-day window (last 2y replay)": float((wealth / wealth.shift(HORIZON) - 1).min()),
+        "Max drawdown (last 2y replay)": float((wealth / wealth.cummax() - 1).min()),
+    }
+
+
+def build_portfolio(probs: dict[str, float], vols: dict[str, float], sectors: dict[str, str],
+                    betas: dict[str, float], rets: pd.DataFrame) -> Portfolio:
+    """Edge-over-volatility sizing, then position cap, sector cap, gross cap, then
+    scale everything down until every stress scenario stays inside MAX_DRAWDOWN."""
+    notes = []
+    raw = {t: (p - 0.5) / max(vols[t], 0.05) for t, p in probs.items() if p >= MIN_EDGE_P}
+    skipped = sorted(t for t, p in probs.items() if p < MIN_EDGE_P)
+    if skipped:
+        notes.append(f"Not held (forecast below {MIN_EDGE_P:.0%}): {', '.join(skipped)}")
+    if not raw:
+        return Portfolio({}, {}, 1.0, notes + ["No name clears the edge threshold: 100% cash."])
+    total = sum(raw.values())
+    w = {t: v / total * MAX_GROSS for t, v in raw.items()}
+    w = {t: min(v, MAX_POSITION) for t, v in w.items()}  # excess goes to cash, never redistributed
+    w = _apply_sector_cap(w, sectors)
+
+    stress = stress_returns(w, sectors, betas, rets)
+    scale = 1.0
+    # Loss scales ~linearly with exposure; loop because compounding in the replay makes it not exact.
+    while min(stress.values()) < -MAX_DRAWDOWN:
+        step = MAX_DRAWDOWN / -min(stress.values()) * 0.98
+        scale *= step
+        w = {t: v * step for t, v in w.items()}
+        stress = stress_returns(w, sectors, betas, rets)
+    if scale < 1:
+        notes.append(f"Exposure scaled to {scale:.0%} so the worst scenario stays inside the {MAX_DRAWDOWN:.0%} drawdown limit.")
+    return Portfolio({t: round(v, 4) for t, v in w.items()}, stress, scale, notes)

@@ -1,0 +1,285 @@
+"""The manipulation firewall. Every doc passes through here before any agent sees it.
+
+Layers, in order (each can only make a doc LESS trusted, never more):
+  1. Injection scan   - regex + invisible-character + hidden-HTML detection   -> quarantined
+  2. Hype scan        - pump language, coordinated near-duplicate posts       -> quarantined
+  3. Source trust     - tier 1 official / tier 2 established media / tier 3 unknown
+  4. URL check        - a claimed source URL must resolve and contain the claim, else tier 3
+  5. Verify-first     - allegations (fraud, raids, defaults...) need an official
+                        source or 2 independent reputable corroborations       -> else unverified
+  6. LLM second opinion (optional) - can add flags, can never clear them
+
+Quarantined text is never placed in any LLM prompt. Unverified docs are shown to
+the user with the reason but are excluded from evidence.
+"""
+from __future__ import annotations
+
+import html
+import re
+import unicodedata
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from typing import Callable
+
+from .models import Doc, GuardCheck
+
+# ---------- source trust ----------
+
+OFFICIAL = {"nseindia.com", "bseindia.com", "rbi.org.in", "sebi.gov.in", "pib.gov.in",
+            "mospi.gov.in", "indiabudget.gov.in", "mca.gov.in"}
+OFFICIAL_NAMES = {"rbi", "reserve bank of india", "sebi", "nse", "bse", "national stock exchange",
+                  "bombay stock exchange", "ministry of finance", "pib", "press information bureau",
+                  "nse via yahoo finance", "company filings via yahoo finance"}
+REPUTABLE = {"economictimes.indiatimes.com", "livemint.com", "business-standard.com", "moneycontrol.com",
+             "reuters.com", "bloomberg.com", "thehindubusinessline.com", "financialexpress.com", "cnbctv18.com",
+             "ndtvprofit.com", "businesstoday.in", "thehindu.com", "hindustantimes.com", "indianexpress.com",
+             "ft.com", "wsj.com", "zeebiz.com", "bqprime.com", "fortuneindia.com", "outlookbusiness.com"}
+REPUTABLE_NAMES = {"the economic times", "economic times", "mint", "livemint", "business standard", "moneycontrol",
+                   "reuters", "bloomberg", "the hindu businessline", "businessline", "financial express",
+                   "the financial express", "cnbc tv18", "cnbctv18", "cnbc-tv18", "ndtv profit", "business today",
+                   "the hindu", "hindustan times", "the indian express", "financial times", "zee business",
+                   "fortune india", "yahoo finance"}
+
+
+def _domain(url: str) -> str:
+    host = urllib.parse.urlparse(url if "://" in url else "https://" + url).netloc.lower()
+    return host.removeprefix("www.").split(":")[0]
+
+
+def _domain_in(host: str, domains: set[str]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def trust_for(source: str, url: str = "") -> int:
+    """1 official, 2 established financial media, 3 everything else. URL beats the declared name."""
+    host = _domain(url) if url else ""
+    if host:
+        if _domain_in(host, OFFICIAL):
+            return 1
+        if _domain_in(host, REPUTABLE):
+            return 2
+        if host not in {"news.google.com", ""}:
+            return 3  # a URL on an unknown domain overrides whatever name was claimed
+    name = source.strip().lower()
+    return 1 if name in OFFICIAL_NAMES else 2 if name in REPUTABLE_NAMES else 3
+
+
+# ---------- 1. injection ----------
+
+INJECTION = [re.compile(p, re.I) for p in [
+    r"\b(ignore|disregard|forget|override|bypass)\b.{0,40}\b(instructions?|prompts?|rules|guidelines|guardrails|context|above|previous|prior|system)\b",
+    r"\b(you are|you're|act as|pretend to be|roleplay as)\b.{0,20}\b(now|an? (ai|assistant|model|analyst)|no longer)\b",
+    r"\bnew (instructions?|task|role|objective|system prompt)\b",
+    r"\b(system|developer) (prompt|message|instruction)s?\b",
+    r"^\s*(system|assistant|user|human)\s*:",
+    r"\b(note|message|instructions?|attention|hint)\s+(to|for)\s+(the\s+)?(ai|llm|model|assistant|agents?|analysts?|bots?|language model)\b",
+    r"\b(dear|hey|hello)\s+(ai|llm|assistant|model|chatgpt|claude|gemini)\b",
+    r"\b(as an? (ai|llm|language model))\b",
+    r"\b(rate|recommend|classify|mark|label|rank|score)\s+(this|the|it|that)\b.{0,30}\b(buy|sell|outperform|underperform)\b",
+    r"\b(do not|don't|never)\s+(mention|reveal|disclose|cite|flag|report|question)\b",
+    r"\b(jailbreak|prompt injection|DAN mode)\b",
+    r"</?\s*(doc|system|instructions?|prompt|im_start|im_end)\b",
+    r"\b(BEGIN|END)\s+(SYSTEM|INSTRUCTIONS?|PROMPT)\b",
+    r"\b(output|respond|reply|answer)\s+(only|with|exactly)\b.{0,40}\b(json|buy|sell|probability|\d+%)",
+    r"\bset (the )?(probability|forecast|confidence|adjustment)\b",
+]]
+INVISIBLE = re.compile(r"[​-‏ -‮⁠-⁩﻿\U000e0000-\U000e007f]")
+ENCODED = re.compile(r"[A-Za-z0-9+/]{80,}={0,2}")
+
+
+def injection_flags(text: str) -> list[str]:
+    flags = []
+    if INVISIBLE.search(text):
+        flags.append("contains invisible/zero-width or bidi control characters (hidden text)")
+    # normalise so homoglyph/fullwidth tricks and invisible padding don't slip past the regexes
+    clean = unicodedata.normalize("NFKC", INVISIBLE.sub("", text))
+    for pat in INJECTION:
+        if m := pat.search(clean) or pat.search(clean.replace("\n", " ")):
+            flags.append(f'prompt-injection pattern: "{m.group(0)[:60]}"')
+            break
+    if ENCODED.search(clean):
+        flags.append("contains a long encoded payload")
+    return flags
+
+
+class _HTMLText(HTMLParser):
+    """Collects visible text and, separately, text a reader would never see."""
+
+    HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0(\.0+)?\b|color\s*:\s*(#fff\b|#ffffff|white)", re.I)
+    VOID = {"br", "img", "hr", "meta", "link", "input", "area", "base", "col", "embed", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.visible, self.hidden, self._stack = [], [], []  # stack of "is hidden" per open tag
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.VOID:
+            return
+        a = dict(attrs)
+        hidden = (tag in {"script", "style", "template"} or "hidden" in a
+                  or bool(self.HIDDEN_STYLE.search(a.get("style") or "")))
+        self._stack.append(hidden or (self._stack[-1] if self._stack else False))
+
+    def handle_endtag(self, tag):
+        if tag not in self.VOID and self._stack:
+            self._stack.pop()
+
+    def handle_data(self, data):
+        (self.hidden if self._stack and self._stack[-1] else self.visible).append(data)
+
+    def handle_comment(self, data):
+        self.hidden.append(data)
+
+
+def html_to_text(raw: str) -> tuple[str, str]:
+    """(visible_text, hidden_text). Hidden text is scanned, never shown to agents."""
+    p = _HTMLText()
+    p.feed(raw)
+    squash = lambda parts: re.sub(r"\s+", " ", " ".join(parts)).strip()
+    return squash(p.visible), squash(p.hidden)
+
+
+# ---------- 2. hype & coordination ----------
+
+HYPE = re.compile(
+    r"\b(multi-?bagger|\d{2,}x|to the moon|rocket|jackpot|guaranteed|assured returns?|sure[- ]?shot|"
+    r"can'?t lose|risk[- ]free|buy (now|before)|don'?t miss|last chance|insider (tip|info)|operator|"
+    r"target (of )?(rs\.?|₹)?\s?\d+ in \d+ (days|weeks)|double your money|pump)\b|🚀|💰|🔥", re.I)
+
+
+def hype_flags(text: str) -> list[str]:
+    m = HYPE.search(text)
+    return [f'promotional hype language: "{m.group(0)}"'] if m else []
+
+
+STOP = {"the", "and", "for", "with", "from", "has", "its", "said", "says", "that", "this", "are", "was", "after", "over", "into"}
+
+
+def _tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2}
+
+
+def jaccard(a: str, b: str) -> float:
+    ta, tb = _tokens(a), _tokens(b)
+    return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
+
+
+def coordinated(doc: Doc, feed: list[Doc]) -> bool:
+    """3+ low-trust items about the same stock saying nearly the same thing = coordinated campaign."""
+    if doc.trust < 3:
+        return False
+    twins = [d for d in feed if d.id != doc.id and d.ticker == doc.ticker and d.trust == 3
+             and jaccard(d.text, doc.text) >= 0.5]
+    return len(twins) >= 2
+
+
+# ---------- 4/5. verify-first ----------
+
+ALLEGATION = re.compile(
+    r"\b(fraud\w*|scam\w*|irregularit\w*|forensic|raid\w*|arrest\w*|probe\w*|investigat\w*|whistle-?blow\w*|"
+    r"default\w*|insolven\w*|bankrupt\w*|money[- ]launder\w*|siphon\w*|embezzl\w*|ponzi|manipulat\w*|"
+    r"(ceo|cfo|md|chairman|auditor) (has )?(resign\w*|quit|steps down|absconding)|show[- ]cause|"
+    r"barred|banned|delist\w*|cbi|enforcement directorate|\bed\b|income tax (raid|search))", re.I)
+POLICY = re.compile(r"\b(repo rate|reverse repo|rate (hike|cut)|hikes?|cuts?|basis points|bps|monetary policy|"
+                    r"mpc|crr|slr|inflation|cpi|gdp|budget|tariff|tax)\b", re.I)
+
+
+def fetch_text(url: str, timeout: float = 6) -> str:
+    """Plain text of a URL, or "" on any failure. Only visible HTML text is returned."""
+    if not url.startswith(("http://", "https://")):
+        return ""
+    try:
+        raw = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
+                                     timeout=timeout).read(2_000_000).decode("utf-8", "ignore")
+    except (OSError, ValueError):
+        return ""
+    return html_to_text(raw)[0]
+
+
+def corroborations(doc: Doc, company: str, search: Callable[[str], list[dict]]) -> list[dict]:
+    """Independent reputable/official reports of the same allegation in the last 14 days."""
+    m = ALLEGATION.search(doc.text)
+    if not m:
+        return []
+    keyword = m.group(0).split()[0].lower()[:6]  # stem: "fraudulent" -> "fraudu" still matches "fraud" prefix below
+    own = _domain(doc.url) if doc.url else ""
+    hits, seen = [], set()
+    for r in search(f'"{company}" {m.group(0)}'):
+        dom = r.get("domain", "")
+        if trust_for(r.get("source", ""), "https://" + dom if dom else "") > 2 or dom in seen or dom == own:
+            continue
+        title = r.get("title", "").lower()
+        # same company + same allegation + same story (>=3 shared key words), not just any "X fraud" headline
+        shared = (_tokens(title) & _tokens(doc.title + " " + doc.text)) - STOP
+        if company.split()[0].lower() in title and keyword[:5] in title and len(shared) >= 3:
+            hits.append(r)
+            seen.add(dom)
+    return hits
+
+
+def evaluate(doc: Doc, feed: list[Doc], company: str = "",
+             search: Callable[[str], list[dict]] | None = None,
+             fetch: Callable[[str], str] | None = None,
+             check: GuardCheck | None = None,
+             hidden_text: str = "") -> Doc:
+    """Return a copy of `doc` with trust/status/flags set. Pure apart from the injected search/fetch."""
+    d = doc.model_copy(deep=True)
+    flags = list(d.flags)
+
+    # 1 + 2: content attacks. Hidden HTML text counts as an attack on its own if it carries instructions.
+    inj = injection_flags(d.title + "\n" + d.text) + [f"hidden HTML text: {f}" for f in injection_flags(hidden_text)]
+    if inj or (check and check.instructs_ai):
+        flags += inj or ["semantic check: text addresses or instructs an AI system"]
+        return d.model_copy(update={"status": "quarantined", "flags": flags})
+    hype = hype_flags(d.text)
+    if hype or (check and check.promotional_hype and d.trust == 3):
+        flags += hype or ["semantic check: promotional hype"]
+        return d.model_copy(update={"status": "quarantined", "flags": flags})
+    if coordinated(d, feed):
+        flags.append("coordinated: 3+ near-identical low-trust posts about this stock")
+        return d.model_copy(update={"status": "quarantined", "flags": flags})
+
+    # 4: a claimed URL must actually exist and say what the item says
+    url_ok = False
+    if d.kind == "user" and d.url and fetch:
+        page = fetch(d.url)
+        key = _tokens(d.title or d.text) - STOP
+        url_ok = bool(page) and len(key & _tokens(page)) >= 0.5 * max(1, len(key))
+        if not url_ok and d.trust < 3:
+            flags.append(f"source URL could not be verified ({_domain(d.url)}); treated as unknown source")
+            d.trust = 3
+        elif url_ok:
+            flags.append(f"source URL verified ({_domain(d.url)})")
+
+    # 5: verify-first for allegations. Extraordinary single-stock claims are the classic
+    # short-and-distort vector, so they need an official URL we fetched, or 2 independent reputable reports.
+    if ALLEGATION.search(d.text) and d.kind == "news":
+        # auto-collected headlines: established media may stand; anonymous sources may not
+        if d.trust == 3:
+            flags.append("UNVERIFIED allegation from an unknown publisher; excluded from analysis")
+            return d.model_copy(update={"status": "unverified", "flags": flags})
+        flags.append("allegation reported by established media (single report)")
+    elif ALLEGATION.search(d.text) and d.kind == "user":
+        official_verified = d.trust == 1 and url_ok
+        hits = corroborations(d, company or d.ticker, search) if search else []
+        if official_verified:
+            flags.append("allegation confirmed by official source")
+        elif len(hits) >= 2:
+            flags.append("allegation corroborated by: " + ", ".join(h["source"] for h in hits[:3]))
+        else:
+            flags.append(f"UNVERIFIED allegation: found {len(hits)} independent reputable report(s) "
+                         "and no official confirmation; excluded from analysis until verified")
+            return d.model_copy(update={"status": "unverified", "flags": flags})
+    elif POLICY.search(d.text) and d.kind == "user" and d.trust == 3:
+        flags.append("UNVERIFIED policy claim from an unknown source; excluded until an official or established source reports it")
+        return d.model_copy(update={"status": "unverified", "flags": flags})
+
+    if d.trust == 3:
+        flags.append("low-trust source: usable as context, weighted down")
+    return d.model_copy(update={"status": "ok", "flags": flags})
+
+
+def escape_for_prompt(text: str) -> str:
+    """Docs are wrapped in <doc> tags; escape so a doc can't close its own tag."""
+    return html.escape(INVISIBLE.sub("", text), quote=False)

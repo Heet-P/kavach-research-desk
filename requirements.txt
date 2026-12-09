@@ -1,0 +1,8 @@
+streamlit==1.55.0
+yfinance==1.8.0
+google-genai==3.8.0
+pydantic==2.14.4
+pandas
+numpy
+pypdf==6.21.3
+pytest

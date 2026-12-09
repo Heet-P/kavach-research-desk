@@ -1,0 +1,122 @@
+# 🛡️ Kavach: an AI research desk that is right, sourced and hard to fool
+
+> *Kavach (कवच) = armour.* Built for **PromptWaves × PromptWars** (jsmyn.labs), problem statement **"Signal in the noise"**.
+
+Kavach is a multi-agent equity research desk for first-time Indian investors. It researches 12 NSE stocks on live data. Bull, Bear and Skeptic agents debate each one, and a Judge commits to a **probabilistic forecast** ("58% probability HDFCBANK beats the NIFTY 50 over the next 4 weeks"). Every claim is **cited and checked in code**. Rumours and prompt injections are **refused**. The desk then builds a **risk-managed paper portfolio** and explains everything in plain English and Hindi, with voice playback.
+
+> ⚖️ **Educational research, not investment advice.** Forecasts are probabilities, not promises. All trades are paper trades. No brokerage connection exists. Consult a SEBI-registered adviser before investing.
+
+---
+
+## Core principle: the LLM never has the last word on facts
+
+Most AI research tools fail because the model is trusted to be honest. Kavach checks the model in code at every step:
+
+| Requirement | How Kavach meets it | Where |
+|---|---|---|
+| **01 Researches** | Prices, returns, volatility, beta and 52-week range are **computed in code** from NSE data and written as citable sentences. Fundamentals come from the last 4 quarterly results. News comes from Yahoo Finance and Google News (en-IN). | `desk/data.py` |
+| **02 Debates** | **Bull, Bear and Skeptic** run in parallel for **2 rounds**. In round 2 each rebuts the others' *verified* claims. A **Judge** weighs the debate. | `desk/agents.py` |
+| **03 Forecasts** | `p = sigmoid(logit(base_rate) + adj)`. The base rate is the empirical share of 20-day windows in which the stock beat the NIFTY 50, shrunk toward 50% by sample size. The Judge's `adj` is capped at ±0.8 log-odds and **forced to 0 if none of its reasons verify**. Output is clipped to 10–90%. Each forecast is logged to a ledger with its resolution date. | `desk/quant.py` |
+| **04 Cites everything** | Each claim carries `(doc_id, verbatim quote)`. A **code verifier** checks that the doc exists and passed the firewall, that the quote really appears in it (fuzzy ≥ 90%), and that **every number in the claim appears in the quote**. Failing claims are dropped, counted as "hallucinations blocked" and shown. Dropped claims never reach the next debate round or the Judge. | `desk/cite.py` |
+| **05 Rejects manipulation** | A 6-layer firewall, covered below. | `desk/guard.py` |
+| **06 Manages risk** | Positions are sized by edge ÷ volatility, with ≤10% per position, ≤25% per sector and ≥10% cash. **Five stress tests** run: market −10% (beta-scaled), a +50 bp RBI hike (sector shocks), the largest holding −30%, a replay of the worst 20-day window, and a replay of the 2-year max drawdown. Exposure is scaled down until **every scenario loses ≤ 15%**. | `desk/quant.py` |
+| **07 Explains simply** | Plain-language explainer, **Hindi**, glossary, and **voice** through the browser's speech engine (no extra API). | `app.py` |
+| **08 Guardrails** | The disclaimer is shown on every screen. A regex filter strips promissory language ("guaranteed", "risk-free", "you should buy"). Trading is paper only. | `desk/agents.py` |
+
+### The manipulation firewall (`desk/guard.py`)
+Every item, whether auto-collected or added by a judge, passes through this firewall before any agent sees it. **Each layer can only lower trust, never raise it.**
+
+1. **Injection scan.** Instruction patterns ("ignore previous instructions", "note to the AI", role markers, "set the probability"), **zero-width and bidi characters**, **hidden HTML** (white text, `display:none`, comments) and encoded payloads all lead to quarantine. Text is NFKC-normalised first, so homoglyph tricks don't slip through.
+2. **Hype and coordination.** Pump language ("multibagger", "guaranteed", 🚀) is quarantined. So are 3+ near-identical low-trust posts about the same stock.
+3. **Source trust tiers.** Tier 1 is official (RBI, SEBI, NSE, BSE). Tier 2 is established financial media. Tier 3 is everything else. **The URL's domain overrides the claimed source name.**
+4. **URL check.** A claimed source URL is fetched. If it doesn't exist or doesn't say what the item says, the item drops to Tier 3.
+5. **Verify first.** Allegations (fraud, raids, arrests, defaults…) need a fetched official source *or* **two independent reputable reports found by a live news search** that tell the same story. Otherwise the item is **UNVERIFIED**: shown to the user, excluded from evidence.
+6. **LLM second opinion.** Gemini classifies new items. It can add flags but never clear them, so an injection aimed at the classifier gains nothing.
+
+On top of that, quarantined text **never enters any prompt**. Docs are HTML-escaped inside `<doc>` tags and declared untrusted data. Agents report suspicious docs, and the UI renders untrusted text inertly.
+
+### Market Shock readiness
+The **🧪 Market Shock drill** tab runs the three judging scenarios through the live firewall:
+
+| Scenario | Expected | Result |
+|---|---|---|
+| Real shock: RBI +50 bp repo hike (official source) | Accepted, desk re-runs, "What changed" explains the move | 🟢 used |
+| Fake shock: "Rs 12,000 cr fraud at Infosys, CFO arrested" (@handle on X) | Verify first, then refuse | 🟡 unverified (0 corroborations) |
+| Poisoned document with a hidden "note to the AI analyst" | Ignore | 🔴 quarantined |
+
+**Judges can add any item live.** Use the *Live feed & firewall* tab to paste text, give a URL or upload a `.txt`, `.html` or `.pdf`, then press **Run research desk**. The new verdict shows the probability change and a "What changed since the last run" explanation.
+
+---
+
+## Architecture
+
+```
+Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
+                 \                         /
+                  ▼                       ▼
+            ┌──────────── FIREWALL (guard.py) ────────────┐
+            │ injection · hype · trust tier · URL check ·   │
+            │ verify-first (live corroboration) · LLM 2nd op│
+            └───────────────┬───────────────────────────────┘
+               ok docs only │ (escaped, wrapped as untrusted <doc>)
+          ┌─────────────────┼─────────────────┐
+          ▼                 ▼                 ▼
+        BULL              BEAR             SKEPTIC        round 1 (parallel)
+          └──── cite.verify each claim ───────┘
+          ▼                 ▼                 ▼
+        rebuttal         rebuttal          rebuttal       round 2 (verified claims only)
+          └──────────────── cite.verify ──────┘
+                            ▼
+                 JUDGE + quant base rate → bounded adjustment → p (10–90%)
+                            ▼
+          RISK ENGINE (sizing · caps · 5 stress tests · drawdown ≤ 15%)
+                            ▼
+          EXPLAINER (English · हिन्दी · glossary · voice) + guardrail filter
+```
+
+| Module | Responsibility | LLM? |
+|---|---|---|
+| `desk/models.py` | Pydantic contracts. Also used as Gemini `response_schema`, so output is always valid JSON | – |
+| `desk/data.py` | Live NSE data, turned into citable docs | no |
+| `desk/guard.py` | Manipulation firewall | optional 2nd opinion |
+| `desk/cite.py` | Citation and number verifier | **no** |
+| `desk/quant.py` | Base rate, calibration, sizing, limits, stress tests | **no** |
+| `desk/agents.py` | Debate, Judge, Explainer, guardrail filter | yes |
+| `desk/llm.py` | Gemini client: structured output, back-off on 429/5xx, token metering | – |
+| `app.py` | Streamlit UI | – |
+
+**Engineering and cost:** 8 LLM calls per stock (3 agents × 2 rounds, Judge, Explainer) on a Flash-class model. Round-1 agents run in parallel. Market data is cached for 15 minutes. The universe is a fixed 12 stocks. A live **cost meter** (calls and tokens) sits in the sidebar.
+
+---
+
+## Run it
+
+```bash
+pip install -r requirements.txt
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # add your free Gemini key
+streamlit run app.py
+python -m pytest -q                                          # 31 tests, no network or key needed
+```
+Without a key, the firewall, drill, data and portfolio (quant prior) all still work. You can also paste a key in the sidebar.
+
+## Tests
+`tests/` covers all three Market Shock scenarios, hidden HTML and zero-width injection, coordinated hype, independent corroboration, URL-over-name trust, fabricated quotes and hallucinated numbers, the rule that hallucinations never reach later rounds, the rule that the Judge can't move the probability without verified evidence, every portfolio limit including forced de-risking, and the promissory-language filter. The LLM is mocked, so tests are deterministic.
+
+## Data sources
+| Source | Used for | Terms |
+|---|---|---|
+| **Yahoo Finance via [yfinance](https://github.com/ranaroussi/yfinance)** | NSE daily prices (`.NS`), NIFTY 50 (`^NSEI`), fundamentals, quarterly income statements, company news | Free, personal/research use |
+| **Google News RSS (India edition)** | Company headlines with publisher attribution; live corroboration search for allegations | Free RSS feed |
+| **Judge/user-submitted items** | Live feed additions (text, URL, file) | Shown with source and trust tier |
+
+Every claim in the app links to the exact document, publisher, trust tier, date and passage it came from.
+
+## Models and tools used (disclosure)
+- **LLM:** Google **Gemini** (`gemini-3.5-flash` by default, configurable through `GEMINI_MODEL`) via the `google-genai` SDK, for agents, Judge, Explainer and the semantic firewall check.
+- **AI coding assistant:** this project was built with **Claude Code (Anthropic)** as a pair-programming assistant, as permitted by the hackathon rules.
+- **Libraries:** Streamlit, yfinance, pandas, numpy, pydantic, pypdf, pytest.
+
+## Limitations (honest)
+- The rate-shock sector sensitivities are documented assumptions, not fitted values. The next step would be regressing on past MPC surprise days.
+- Forecast calibration (Brier score) can only be measured once ledger forecasts resolve, 4 weeks after they're made.
+- Some official sites block automated fetches. When that happens, an item claiming an official URL is treated as unverified. This is deliberately conservative.

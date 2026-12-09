@@ -1,0 +1,52 @@
+import numpy as np
+import pandas as pd
+
+from desk import quant
+
+
+def _rets(tickers, n=500, seed=0):
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(rng.normal(0.0005, 0.02, (n, len(tickers))), columns=tickers)
+
+
+def test_base_rate_bounded_and_shrunk():
+    idx = pd.date_range("2024-01-01", periods=500, freq="B")
+    bench = pd.Series(np.linspace(100, 120, 500), idx)
+    always_wins = pd.Series(np.linspace(100, 300, 500), idx)
+    p = quant.base_rate(always_wins, bench)
+    assert 0.5 < p < 0.95  # strong but never certain
+
+
+def test_final_probability_caps_llm_influence():
+    assert quant.final_probability(0.5, 50) == quant.final_probability(0.5, quant.MAX_ADJ)
+    assert quant.final_probability(0.5, quant.MAX_ADJ) < 0.70
+    assert quant.P_FLOOR <= quant.final_probability(0.12, -0.8) <= quant.P_CAP
+
+
+def test_portfolio_respects_every_limit():
+    t = ["A", "B", "C", "D", "E", "F"]
+    sectors = {"A": "Banks", "B": "Banks", "C": "Banks", "D": "IT", "E": "Realty", "F": "FMCG"}
+    probs = {"A": 0.7, "B": 0.68, "C": 0.66, "D": 0.6, "E": 0.62, "F": 0.52}
+    vols = dict.fromkeys(t, 0.2)
+    betas = dict.fromkeys(t, 1.2)
+    p = quant.build_portfolio(probs, vols, sectors, betas, _rets(t))
+    assert "F" not in p.weights  # below edge threshold
+    assert all(w <= quant.MAX_POSITION + 1e-9 for w in p.weights.values())
+    assert sum(w for k, w in p.weights.items() if sectors[k] == "Banks") <= quant.MAX_SECTOR + 1e-9
+    assert sum(p.weights.values()) <= quant.MAX_GROSS + 1e-9
+    assert min(p.stress.values()) >= -quant.MAX_DRAWDOWN
+
+
+def test_drawdown_limit_forces_scale_down():
+    t = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
+    sectors = {k: f"S{i}" for i, k in enumerate(t)}
+    rng = np.random.default_rng(1)
+    crash = pd.DataFrame(rng.normal(-0.01, 0.03, (500, 10)), columns=t)  # brutal bear market
+    p = quant.build_portfolio(dict.fromkeys(t, 0.7), dict.fromkeys(t, 0.3), sectors, dict.fromkeys(t, 1.5), crash)
+    assert p.scale < 1
+    assert min(p.stress.values()) >= -quant.MAX_DRAWDOWN
+
+
+def test_all_cash_when_no_edge():
+    p = quant.build_portfolio({"A": 0.5}, {"A": 0.2}, {"A": "IT"}, {"A": 1}, _rets(["A"]))
+    assert p.weights == {} and p.cash == 1

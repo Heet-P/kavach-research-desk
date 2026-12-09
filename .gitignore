@@ -1,0 +1,11 @@
+# secrets
+.env
+.streamlit/secrets.toml
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+# local
+*.pdf
+.playwright-mcp/
