@@ -48,6 +48,20 @@ The **🧪 Market Shock drill** tab runs the three judging scenarios through the
 
 ---
 
+## Familiar by design (Jakob's Law)
+
+Indian traders spend their day in broker apps and TradingView, so Kavach uses the conventions they already know rather than inventing new ones:
+
+| Convention traders expect | In Kavach |
+|---|---|
+| Index strip (NIFTY 50, NIFTY BANK, SENSEX) | Market bar under the header, refreshed every minute |
+| Watchlist on the left with search, last price and day change in green or red | Same, with **B / S** buttons that appear on hover or keyboard focus |
+| Candlestick chart with range buttons and moving averages | TradingView Lightweight Charts with 1M–2Y ranges, 50- and 200-day averages, and volume |
+| Order window: blue for Buy, orange-red for Sell, quantity, market price, required funds | Same layout. **Every paper order passes the desk's risk checks** (≤10% per stock, ≤25% per sector, ≥10% cash). A breach is rejected with the reason and the most you can buy. |
+| Orders and Holdings pages with average cost, LTP and P&L | Same columns, all paper money |
+
+The new part, the AI research desk, sits under the chart. Users learn only that one new thing.
+
 ## Architecture
 
 ```
@@ -107,7 +121,7 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 pip install -r requirements.txt
 cp .env.example .env              # add your free key: https://aistudio.google.com/apikey
 uvicorn server:app --port 8080     # open http://localhost:8080
-python -m pytest -q                # 41 tests, no network or key needed
+python -m pytest -q                # 46 tests, no network or key needed
 ```
 Or use Docker: `docker build -t kavach . && docker run -p 8080:8080 -e GEMINI_API_KEY=... kavach`.
 Without a key, the firewall, drill, live data and portfolio (on base rates) all still work. API docs are at `/api/docs`.
@@ -127,6 +141,7 @@ Every claim in the app links to the exact document, publisher, trust tier, date 
 ## Models and tools used (disclosure)
 - **LLM:** Google **Gemini** via the `google-genai` SDK. **Gemini 3.8 Flash** (`gemini-3.8-flash`) runs the Bull, Bear and Skeptic agents, the Judge, the Explainer and the semantic firewall check. The newest model is discovered automatically. Override with `GEMINI_MODEL`, or give the Judge a stronger model with `GEMINI_JUDGE_MODEL`.
 - **AI coding assistant:** this project was built with **Claude Code (Anthropic)** as a pair-programming assistant, as permitted by the hackathon rules.
+- **Charts:** [TradingView Lightweight Charts](https://github.com/tradingview/lightweight-charts) v4.2.3 (Apache-2.0), served locally.
 - **Libraries:** FastAPI, uvicorn, yfinance, pandas, numpy, pydantic, pypdf, pytest. The frontend uses no framework. Fonts are IBM Plex Sans and IBM Plex Sans Devanagari (Google Fonts).
 
 ## Limitations (honest)

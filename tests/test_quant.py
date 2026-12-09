@@ -50,3 +50,17 @@ def test_drawdown_limit_forces_scale_down():
 def test_all_cash_when_no_edge():
     p = quant.build_portfolio({"A": 0.5}, {"A": 0.2}, {"A": "IT"}, {"A": 1}, _rets(["A"]))
     assert p.weights == {} and p.cash == 1
+
+
+def test_order_risk_checks():
+    px = {"A": 100.0, "B": 100.0, "C": 50.0, "D": 100.0}
+    sec = {"A": "Banks", "B": "Banks", "C": "IT", "D": "Banks"}
+    cash = 100_000.0
+    assert quant.check_order("BUY", "A", 100, px, {}, cash, sec) is None          # 10% exactly
+    assert "exceed 10%" in quant.check_order("BUY", "A", 101, px, {}, cash, sec)
+    # equity 100k with 20k already in Banks: a 6k bank buy passes the 10% name cap but breaks the 25% sector cap
+    assert "sector" in quant.check_order("BUY", "D", 60, px, {"A": 100, "B": 100}, 80_000.0, sec)
+    assert "only sell" in quant.check_order("SELL", "C", 5, px, {"C": 2}, cash, sec)
+    assert quant.check_order("SELL", "C", 2, px, {"C": 2}, cash, sec) is None
+    assert "at least 1" in quant.check_order("BUY", "C", 0, px, {}, cash, sec)
+    assert "cash" in quant.check_order("BUY", "C", 10, px, {}, 100.0, sec)

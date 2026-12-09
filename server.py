@@ -48,7 +48,11 @@ app = FastAPI(title="Kavach Research Desk", docs_url="/api/docs")
 async def security_headers(request, call_next):
     resp = await call_next(request)
     resp.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; "
+        # The chart library injects one fixed <style> block (allowed by its exact hash, nothing else can be) and
+        # positions canvases with inline style attributes. Scripts stay 'self'-only.
+        "default-src 'self'; script-src 'self'; "
+        "style-src 'self' https://fonts.googleapis.com 'sha256-3pRED1tOXas1FXFoPb9TGCjmYe9XQsmO9OV23khV2nY='; "
+        "style-src-attr 'unsafe-inline'; "
         "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
@@ -127,6 +131,10 @@ class Session:
     user_docs: list[Doc] = field(default_factory=list)
     history: dict[str, list[Analysis]] = field(default_factory=dict)
     ledger: list[dict] = field(default_factory=list)
+    # paper trading account
+    cash: float = quant.CAPITAL
+    holdings: dict[str, list] = field(default_factory=dict)  # ticker -> [qty, average price]
+    orders: list[dict] = field(default_factory=list)
 
 
 SESSIONS: OrderedDict[str, Session] = OrderedDict()
@@ -313,6 +321,80 @@ def portfolio(s: Session = Depends(session)):
         "stress": [{"scenario": k, "pnl": v} for k, v in p.stress.items()],
         "ledger": s.ledger,
     }
+
+
+def _quote(series) -> dict:
+    s = series.dropna()
+    ltp, prev = float(s.iloc[-1]), float(s.iloc[-2])
+    return {"ltp": ltp, "chg": ltp - prev, "pct": ltp / prev - 1}
+
+
+@app.get("/api/quotes")
+def quotes():
+    px = prices()
+    idx = cached("indices", 900, data.index_closes)
+    return {"as_of": px.index[-1].strftime("%Y-%m-%d"),
+            "indices": [{"name": n, **_quote(idx[n])} for n in data.INDICES if n in idx],
+            "stocks": [{"ticker": t, "name": data.name_of(t), "sector": data.sector_of(t), **_quote(px[t])} for t in TICKERS]}
+
+
+RANGES = {"1M": 21, "3M": 63, "6M": 126, "1Y": 252, "2Y": 504}
+
+
+@app.get("/api/chart/{ticker}")
+def chart(ticker: Literal[tuple(TICKERS)], range: Literal[tuple(RANGES)] = "6M"):  # type: ignore[valid-type]  # noqa: A002
+    df = cached(("ohlc", ticker), 900, lambda: data.ohlc(ticker))
+    ma50, ma200 = df["Close"].rolling(50).mean(), df["Close"].rolling(200).mean()  # on full history, then slice
+    view = df.iloc[-RANGES[range]:]
+    day = lambda i: i.strftime("%Y-%m-%d")
+    return {"candles": [{"time": day(i), "open": r.Open, "high": r.High, "low": r.Low, "close": r.Close, "volume": r.Volume}
+                        for i, r in view.iterrows()],
+            "ma50": [{"time": day(i), "value": v} for i, v in ma50.loc[view.index].dropna().items()],
+            "ma200": [{"time": day(i), "value": v} for i, v in ma200.loc[view.index].dropna().items()]}
+
+
+class Order(BaseModel):
+    ticker: Literal[tuple(TICKERS)]  # type: ignore[valid-type]
+    side: Literal["BUY", "SELL"]
+    qty: int = Field(gt=0, le=100_000)
+
+
+def _ltp() -> dict[str, float]:
+    last = prices().iloc[-1]
+    return {t: float(last[t]) for t in TICKERS}
+
+
+@app.post("/api/orders")
+def place_order(o: Order, s: Session = Depends(session)):
+    """Paper order, filled at the last traded price, after the same risk limits as the model portfolio."""
+    px = _ltp()
+    held = {t: h[0] for t, h in s.holdings.items()}
+    reason = quant.check_order(o.side, o.ticker, o.qty, px, held, s.cash, {t: data.sector_of(t) for t in TICKERS})
+    rec = {"id": len(s.orders) + 1, "time": datetime.now().isoformat(timespec="seconds"), "ticker": o.ticker,
+           "side": o.side, "qty": o.qty, "price": px[o.ticker], "status": "REJECTED" if reason else "FILLED", "reason": reason}
+    if not reason:
+        qty, avg = s.holdings.get(o.ticker, [0, 0.0])
+        if o.side == "BUY":
+            s.holdings[o.ticker] = [qty + o.qty, (qty * avg + o.qty * px[o.ticker]) / (qty + o.qty)]
+            s.cash -= o.qty * px[o.ticker]
+        else:
+            s.cash += o.qty * px[o.ticker]
+            if qty - o.qty:
+                s.holdings[o.ticker] = [qty - o.qty, avg]
+            else:
+                s.holdings.pop(o.ticker)
+    s.orders.append(rec)
+    return rec
+
+
+@app.get("/api/account")
+def account(s: Session = Depends(session)):
+    px = _ltp()
+    rows = [{"ticker": t, "name": data.name_of(t), "qty": q, "avg": a, "ltp": px[t], "value": q * px[t],
+             "pnl": q * (px[t] - a), "pnl_pct": px[t] / a - 1} for t, (q, a) in s.holdings.items()]
+    invested = sum(r["value"] for r in rows)
+    return {"cash": s.cash, "invested": invested, "equity": s.cash + invested,
+            "pnl": s.cash + invested - quant.CAPITAL, "holdings": rows, "orders": s.orders[::-1]}
 
 
 DRILL = [

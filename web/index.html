@@ -4,12 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kavach Research Desk</title>
-  <meta name="description" content="An AI research desk for Indian stocks that cites every claim and refuses rumours and manipulation.">
+  <meta name="description" content="A paper-trading terminal for Indian stocks with an AI research desk that cites every claim and refuses rumours and manipulation.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Devanagari:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
   <link rel="stylesheet" href="/static/style.css">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 4 7v8c0 7 5 13 12 15 7-2 12-8 12-15V7z' fill='%2317204A'/%3E%3C/svg%3E">
+  <!-- TradingView Lightweight Charts (Apache-2.0), served locally so the CSP can stay 'self'-only -->
+  <script src="/static/vendor/lightweight-charts.js" defer></script>
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
@@ -20,23 +22,42 @@
       <span>Kavach</span>
     </div>
     <nav class="views" aria-label="Views">
-      <button class="view" data-view="desk" aria-current="page">Desk</button>
-      <button class="view" data-view="portfolio">Paper portfolio</button>
+      <button class="view" data-view="desk" aria-current="page">Dashboard</button>
+      <button class="view" data-view="orders">Orders</button>
+      <button class="view" data-view="holdings">Holdings</button>
+      <button class="view" data-view="portfolio">Model portfolio</button>
       <button class="view" data-view="drill">Shock drill</button>
       <button class="view" data-view="method">How it works</button>
     </nav>
     <div class="meter" id="meter" aria-live="polite"></div>
   </header>
-  <p class="disclaimer" id="disclaimer">Educational research, not investment advice. Paper trades only.</p>
+  <div class="marketbar">
+    <ul class="indices" id="indices" aria-label="Market indices"></ul>
+    <p class="disclaimer" id="disclaimer">Educational research, not investment advice. Paper trades only.</p>
+  </div>
 
   <main id="main">
     <section class="layout" data-panel="desk">
-      <aside class="rail" aria-label="Stocks">
-        <h2 class="rail-title">Watchlist</h2>
+      <aside class="watch" aria-label="Watchlist">
+        <label class="search"><span class="sr">Search stocks</span>
+          <input id="search" type="search" placeholder="Search eg: infy, sbin, bank" autocomplete="off">
+        </label>
+        <p class="watch-meta" id="watch-meta"></p>
         <ol id="rail" class="rail-list"></ol>
       </aside>
 
-      <div class="desk" id="desk" aria-live="polite"></div>
+      <div class="desk" id="center">
+        <div id="quotehead"></div>
+        <section class="chart-card" aria-label="Price chart">
+          <div class="chart-bar">
+            <div class="ranges" role="group" aria-label="Chart range" id="ranges"></div>
+            <div class="chart-legend" id="chart-legend"></div>
+          </div>
+          <div id="chart" class="chart" role="img" aria-label="Daily candlestick chart"></div>
+          <p class="attrib">Chart by <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView</a> Lightweight Charts. Daily data, may be delayed.</p>
+        </section>
+        <div id="desk" class="desk-body" aria-live="polite"></div>
+      </div>
 
       <aside class="feed" aria-label="Live feed and firewall">
         <h2>Live feed</h2>
@@ -57,6 +78,8 @@
       </aside>
     </section>
 
+    <section class="page" data-panel="orders" hidden></section>
+    <section class="page" data-panel="holdings" hidden></section>
     <section class="page" data-panel="portfolio" hidden></section>
     <section class="page" data-panel="drill" hidden></section>
     <section class="page prose" data-panel="method" hidden>
@@ -68,7 +91,7 @@
         <li><strong>Debate.</strong> Bull, Bear and Skeptic argue for two rounds on Gemini. Every claim must quote its source.</li>
         <li><strong>Verify.</strong> Code checks each quote exists in the cited document and that every number in the claim appears in the quote. Claims that fail are struck out and never reach the next round.</li>
         <li><strong>Judge.</strong> A judge agent weighs the verified debate. It can move the historical base rate by a limited amount, and only with verified reasons. Forecasts stay between 10% and 90%.</li>
-        <li><strong>Size and stress.</strong> The paper portfolio caps each stock at 10%, each sector at 25%, keeps 10% cash and scales down until no stress scenario loses more than 15%.</li>
+        <li><strong>Trade on paper, inside limits.</strong> Every paper order passes the same risk checks as the model portfolio: at most 10% in one stock, 25% in one sector, and 10% always in cash. Breaches are rejected with the reason.</li>
         <li><strong>Explain.</strong> A plain-language summary in English and Hindi, read aloud on request, with promissory language filtered out.</li>
       </ol>
     </section>
@@ -81,5 +104,33 @@
     </form>
     <div id="source-body"></div>
   </dialog>
+
+  <dialog id="ticket" class="ticket" aria-labelledby="ticket-title">
+    <form id="ticket-form">
+      <div class="ticket-head">
+        <div>
+          <h2 id="ticket-title">Buy</h2>
+          <p id="ticket-sub" class="ticket-sub"></p>
+        </div>
+        <div class="side-toggle" role="group" aria-label="Order side">
+          <button type="button" data-side="BUY">Buy</button>
+          <button type="button" data-side="SELL">Sell</button>
+        </div>
+      </div>
+      <div class="ticket-body">
+        <label>Quantity <input id="ticket-qty" name="qty" type="number" min="1" step="1" value="1" required></label>
+        <label>Price <input value="Market" disabled></label>
+        <p class="hint">Paper order at the last traded price. No real money, no broker connection.</p>
+        <p id="ticket-msg" class="form-msg" role="status"></p>
+      </div>
+      <div class="ticket-foot">
+        <p id="ticket-need" class="ticket-need"></p>
+        <button class="btn" id="ticket-go" type="submit">Buy</button>
+        <button class="btn quiet" type="button" id="ticket-cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

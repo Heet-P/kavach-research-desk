@@ -117,3 +117,29 @@ def test_daily_budget_cap_blocks_calls(monkeypatch):
     g._lock, g.daily_cap, g._day, g._today, g.models = threading.Lock(), 1, date.today(), 1, {"fast": "x"}
     with pytest.raises(BudgetExceeded):
         g.json("s", "p", Doc)
+
+
+def test_paper_orders_respect_risk_limits_and_track_pnl(monkeypatch):
+    ok = client.post("/api/orders", headers=H, json={"ticker": "SBIN", "side": "BUY", "qty": 1}).json()
+    assert ok["status"] == "FILLED"
+    huge = client.post("/api/orders", headers=H, json={"ticker": "SBIN", "side": "BUY", "qty": 99_999}).json()
+    assert huge["status"] == "REJECTED" and huge["reason"]
+    short = client.post("/api/orders", headers=H, json={"ticker": "TCS", "side": "SELL", "qty": 1}).json()
+    assert short["status"] == "REJECTED"
+    acct = client.get("/api/account", headers=H).json()
+    assert acct["holdings"][0]["qty"] == 1 and len(acct["orders"]) == 3
+    assert abs(acct["equity"] - (acct["cash"] + acct["invested"])) < 1e-6
+    assert client.post("/api/orders", headers=H, json={"ticker": "SBIN", "side": "BUY", "qty": 0}).status_code == 422
+
+
+def test_quotes_and_chart(monkeypatch):
+    idx = pd.DataFrame({"NIFTY 50": [100.0, 101.0], "NIFTY BANK": [50.0, 49.0], "SENSEX": [300.0, 303.0]})
+    monkeypatch.setattr(server.data, "index_closes", lambda: idx)
+    q = client.get("/api/quotes").json()
+    assert len(q["stocks"]) == 12 and abs(q["indices"][0]["pct"] - 0.01) < 1e-9
+    days = pd.date_range("2025-01-01", periods=300, freq="B")
+    df = pd.DataFrame({"Open": 1.0, "High": 2.0, "Low": 0.5, "Close": np.linspace(1, 3, 300), "Volume": 10}, index=days)
+    monkeypatch.setattr(server.data, "ohlc", lambda t: df)
+    c = client.get("/api/chart/SBIN?range=1M").json()
+    assert len(c["candles"]) == 21 and len(c["ma200"]) == 21
+    assert client.get("/api/chart/SBIN?range=5Y").status_code == 422

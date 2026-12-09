@@ -18,7 +18,10 @@ const ROLES = {
 const STATUS = { ok: "Used", unverified: "Unverified, excluded", quarantined: "Quarantined" };
 const TIER = { 1: "Official", 2: "Established media", 3: "Unknown source" };
 
-const state = { ticker: "HDFCBANK", data: null, live: null, fresh: null };
+const state = { ticker: "HDFCBANK", data: null, live: null, fresh: null, quotes: null, range: "6M", filter: "", charted: null };
+const inr = (x, d = 2) => x.toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
+const signed = (x, d = 2) => `${x >= 0 ? "+" : ""}${inr(x, d)}`;
+const dir = (x) => (x >= 0 ? "up" : "down");
 const $ = (sel) => document.querySelector(sel);
 const pct = (x, d = 0) => `${(x * 100).toFixed(d)}%`;
 
@@ -49,13 +52,23 @@ async function api(path, opts = {}) {
 // ---------------------------------------------------------------- data
 
 async function load() {
-  state.data = await (await api(`/api/state?ticker=${state.ticker}`)).json();
-  $("#disclaimer").textContent = state.data.disclaimer;
-  renderMeter(state.data.meter);
+  const [st, q] = await Promise.all([
+    api(`/api/state?ticker=${state.ticker}`).then((r) => r.json()),
+    state.quotes ? Promise.resolve(state.quotes) : api("/api/quotes").then((r) => r.json()),
+  ]);
+  state.data = st;
+  state.quotes = q;
+  $("#disclaimer").textContent = st.disclaimer;
+  renderMeter(st.meter);
+  renderIndices();
   renderRail();
+  renderQuoteHead();
+  if (state.charted !== state.ticker) drawChart();
   renderDesk();
   renderFeed();
 }
+
+const quoteOf = (t) => state.quotes?.stocks.find((s) => s.ticker === t);
 
 function docsById() {
   const map = {};
@@ -74,19 +87,32 @@ function renderMeter(m) {
   el.title = `Debate: ${m.models.fast}. Judge: ${m.models.smart}.`;
 }
 
+function select(ticker) {
+  if (state.live || ticker === state.ticker) return;
+  state.ticker = ticker;
+  load();
+}
+
+// Watchlist, laid out the way every Indian broker app does it: symbol left, last price and
+// day change right in green/red, Buy/Sell actions revealed on hover or keyboard focus.
 function renderRail() {
-  const list = $("#rail");
-  list.replaceChildren(...state.data.universe.map((u) =>
-    h("li", {}, h("button", {
-      class: "stock", "aria-current": u.ticker === state.ticker ? "true" : "false",
-      onclick: () => { if (state.live) return; state.ticker = u.ticker; load(); },
-    },
-      h("span", { class: "sym" }, u.ticker),
-      h("span", { class: "nm" }, u.name),
-      u.probability != null
-        ? h("span", { class: "pr mine", title: "Desk forecast: chance of beating the NIFTY 50 in 4 weeks" }, pct(u.probability))
-        : h("span", { class: "pr", title: "Historical base rate" }, pct(u.base_rate)),
-    ))));
+  const f = state.filter.trim().toLowerCase();
+  const rows = state.data.universe.filter((u) => !f || `${u.ticker} ${u.name} ${u.sector}`.toLowerCase().includes(f));
+  $("#watch-meta").textContent = `${rows.length} / ${state.data.universe.length} stocks · NSE`;
+  $("#rail").replaceChildren(...rows.map((u) => {
+    const q = quoteOf(u.ticker);
+    return h("li", { class: `wl ${u.ticker === state.ticker ? "on" : ""}` },
+      h("button", { class: "wl-main", "aria-current": u.ticker === state.ticker ? "true" : "false", onclick: () => select(u.ticker) },
+        h("span", { class: "sym" }, u.ticker,
+          u.probability != null ? h("span", { class: "ai", title: "Research desk forecast: chance of beating the NIFTY 50 in 4 weeks" }, `AI ${pct(u.probability)}`) : null),
+        q ? h("span", { class: `pct ${dir(q.pct)}` }, `${signed(q.pct * 100)}%`) : null,
+        h("span", { class: "nm" }, u.name),
+        q ? h("span", { class: `ltp ${dir(q.pct)}` }, inr(q.ltp)) : null),
+      h("span", { class: "wl-actions" },
+        h("button", { class: "mini buy", "aria-label": `Buy ${u.ticker}`, onclick: () => openTicket(u.ticker, "BUY") }, "B"),
+        h("button", { class: "mini sell", "aria-label": `Sell ${u.ticker}`, onclick: () => openTicket(u.ticker, "SELL") }, "S")));
+  }));
+  if (!rows.length) $("#rail").append(h("li", { class: "hint wl-empty" }, "No stock matches. Try a ticker like SBIN or a sector like IT."));
   const sel = $("#add-ticker");
   if (!sel.options.length) {
     sel.append(h("option", { value: "MACRO" }, "Whole market"));
@@ -103,7 +129,7 @@ function renderDesk() {
   const ready = state.data.llm_ready;
   const desk = $("#desk");
   const head = h("div", { class: "head" },
-    h("div", {}, h("h1", {}, u.name), h("p", { class: "sub" }, `${u.ticker} on NSE, ${u.sector} sector`)),
+    h("div", {}, h("h2", {}, "Research desk"), h("p", { class: "sub" }, "Three AI analysts debate, a judge commits to a forecast, every claim is checked.")),
     h("button", { class: "btn", onclick: run, disabled: !ready || !!state.live },
       state.live ? "Desk is working" : a ? "Run again with the latest feed" : "Run the desk"));
   if (state.live) { desk.replaceChildren(head, ...liveView()); return; }
@@ -462,14 +488,202 @@ async function injectDrill() {
   show("desk");
 }
 
+// ---------------------------------------------------------------- terminal: indices, quote, chart
+
+function renderIndices() {
+  $("#indices").replaceChildren(...state.quotes.indices.map((i) => h("li", {},
+    h("span", { class: "ix-name" }, i.name), h("span", { class: "ix-val" }, inr(i.ltp)),
+    h("span", { class: `ix-chg ${dir(i.pct)}` }, `${signed(i.chg)} (${signed(i.pct * 100)}%)`))));
+}
+
+function renderQuoteHead() {
+  const u = state.data.universe.find((x) => x.ticker === state.ticker);
+  const q = quoteOf(state.ticker);
+  $("#quotehead").replaceChildren(h("div", { class: "quote" },
+    h("div", {},
+      h("h1", {}, u.name),
+      h("p", { class: "sub" }, `${u.ticker} · NSE · ${u.sector}`)),
+    q ? h("div", { class: "quote-px" },
+      h("span", { class: "ltp-big" }, `₹${inr(q.ltp)}`),
+      h("span", { class: `chg ${dir(q.pct)}` }, `${signed(q.chg)} (${signed(q.pct * 100)}%)`),
+      h("span", { class: "hint" }, `as of ${state.quotes.as_of}`)) : null,
+    h("div", { class: "quote-act" },
+      h("button", { class: "btn buy", onclick: () => openTicket(state.ticker, "BUY") }, "Buy"),
+      h("button", { class: "btn sell", onclick: () => openTicket(state.ticker, "SELL") }, "Sell"))));
+}
+
+/** Resolve a CSS colour token (which may use light-dark()) to a concrete colour the chart canvas understands. */
+function token(name) {
+  const probe = h("span", { style: `color: var(${name})` });
+  document.body.append(probe);
+  const c = getComputedStyle(probe).color;
+  probe.remove();
+  return c;
+}
+
+let chart = null;
+async function drawChart() {
+  state.charted = state.ticker;
+  const box = $("#chart");
+  $("#ranges").replaceChildren(...["1M", "3M", "6M", "1Y", "2Y"].map((r) => h("button", {
+    class: "range", "aria-pressed": r === state.range ? "true" : "false",
+    onclick: () => { state.range = r; drawChart(); },
+  }, r)));
+  if (!window.LightweightCharts) { box.replaceChildren(h("p", { class: "hint" }, "Chart library failed to load.")); return; }
+  box.classList.add("sk");
+  let d;
+  try { d = await (await api(`/api/chart/${state.ticker}?range=${state.range}`)).json(); }
+  catch (e) { box.classList.remove("sk"); box.replaceChildren(h("p", { class: "bad-text" }, `Chart unavailable: ${e.message}`)); return; }
+  box.classList.remove("sk");
+  if (chart) chart.remove();
+  box.replaceChildren();
+  const [muted, line, up, down, ma1, ma2, volc] = ["--muted", "--line", "--up", "--down", "--ma50", "--ma200", "--vol"].map(token);
+  chart = LightweightCharts.createChart(box, {
+    autoSize: true,
+    layout: { background: { color: "transparent" }, textColor: muted, fontFamily: "IBM Plex Sans, sans-serif" },
+    grid: { vertLines: { color: line }, horzLines: { color: line } },
+    rightPriceScale: { borderColor: line }, timeScale: { borderColor: line },
+    crosshair: { mode: 0 },
+  });
+  const candles = chart.addCandlestickSeries({ upColor: up, downColor: down, borderVisible: false, wickUpColor: up, wickDownColor: down });
+  candles.setData(d.candles);
+  const vol = chart.addHistogramSeries({ priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
+  chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+  vol.setData(d.candles.map((c) => ({ time: c.time, value: c.volume })));
+  vol.applyOptions({ color: volc });
+  for (const [data, color] of [[d.ma50, ma1], [d.ma200, ma2]]) {
+    chart.addLineSeries({ color, lineWidth: 2, lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false }).setData(data);
+  }
+  chart.timeScale().fitContent();
+  $("#chart-legend").replaceChildren(
+    h("span", { class: "lg ma50" }, "50-day average"), h("span", { class: "lg ma200" }, "200-day average"));
+}
+
+// ---------------------------------------------------------------- paper order ticket
+
+const ticket = { ticker: null, side: "BUY" };
+
+function openTicket(ticker, side) {
+  ticket.ticker = ticker;
+  setSide(side);
+  $("#ticket-qty").value = 1;
+  $("#ticket-msg").textContent = "";
+  updateNeed();
+  $("#ticket").showModal();
+  $("#ticket-qty").focus();
+}
+
+function setSide(side) {
+  ticket.side = side;
+  const d = $("#ticket");
+  d.classList.toggle("sell", side === "SELL");
+  const q = quoteOf(ticket.ticker);
+  $("#ticket-title").textContent = `${side === "BUY" ? "Buy" : "Sell"} ${ticket.ticker}`;
+  $("#ticket-sub").textContent = q ? `NSE ₹${inr(q.ltp)} (${signed(q.pct * 100)}%)` : "NSE";
+  $("#ticket-go").textContent = side === "BUY" ? "Buy" : "Sell";
+  for (const b of d.querySelectorAll(".side-toggle button")) b.setAttribute("aria-pressed", b.dataset.side === side ? "true" : "false");
+  updateNeed();
+}
+
+function updateNeed() {
+  const q = quoteOf(ticket.ticker);
+  const qty = Math.max(0, parseInt($("#ticket-qty").value || "0", 10));
+  $("#ticket-need").textContent = q ? `${ticket.side === "BUY" ? "Approx. required" : "Approx. proceeds"}: ₹${inr(qty * q.ltp)}` : "";
+}
+
+for (const b of document.querySelectorAll(".side-toggle button")) b.addEventListener("click", () => setSide(b.dataset.side));
+$("#ticket-qty").addEventListener("input", updateNeed);
+$("#ticket-cancel").addEventListener("click", () => $("#ticket").close());
+$("#ticket-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const qty = parseInt($("#ticket-qty").value, 10);
+  const go = $("#ticket-go");
+  go.disabled = true;
+  try {
+    const o = await (await api("/api/orders", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ticker: ticket.ticker, side: ticket.side, qty }) })).json();
+    if (o.status === "REJECTED") { $("#ticket-msg").textContent = `Rejected by the risk check: ${o.reason}`; return; }
+    $("#ticket").close();
+    toast(`${o.side === "BUY" ? "Bought" : "Sold"} ${o.qty} ${o.ticker} at ₹${inr(o.price)} (paper).`);
+  } catch (err) {
+    $("#ticket-msg").textContent = `Order not placed: ${err.message}`;
+  } finally { go.disabled = false; }
+});
+
+let toastTimer;
+function toast(text) {
+  const t = $("#toast");
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
+}
+
+// ---------------------------------------------------------------- orders & holdings
+
+const sk = (n) => Array.from({ length: n }, () => h("div", { class: "sk line" }));
+
+async function renderOrders() {
+  const page = $('[data-panel="orders"]');
+  page.replaceChildren(h("h1", {}, "Orders"), ...sk(4));
+  const a = await (await api("/api/account")).json();
+  page.replaceChildren(h("h1", {}, "Orders"),
+    a.orders.length ? h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, ...["Time", "Type", "Instrument", "Qty", "Price", "Status"].map((x, i) => h("th", { class: i === 3 || i === 4 ? "num" : "" }, x)))),
+      h("tbody", {}, a.orders.map((o) => h("tr", {},
+        h("td", {}, o.time.slice(11, 19)),
+        h("td", {}, h("span", { class: `tag ${o.side === "BUY" ? "buy" : "sell"}` }, o.side)),
+        h("td", {}, o.ticker),
+        h("td", { class: "num" }, o.qty),
+        h("td", { class: "num" }, inr(o.price)),
+        h("td", {}, h("span", { class: `tag ${o.status === "FILLED" ? "ok" : "bad"}` }, o.status),
+          o.reason ? h("span", { class: "why-row" }, o.reason) : null))))))
+      : h("div", { class: "empty" }, h("h2", {}, "No orders yet"),
+        h("p", {}, "Hover a stock in the watchlist and press B or S, or use the Buy and Sell buttons on the dashboard. Every order is paper only and passes the desk's risk checks."),
+        h("button", { class: "btn", onclick: () => show("desk") }, "Go to the dashboard")));
+}
+
+async function renderHoldings() {
+  const page = $('[data-panel="holdings"]');
+  page.replaceChildren(h("h1", {}, "Holdings"), ...sk(4));
+  const a = await (await api("/api/account")).json();
+  const stat = (label, value, cls = "") => h("div", { class: "stat" }, h("span", { class: "hint" }, label), h("span", { class: `stat-v ${cls}` }, value));
+  page.replaceChildren(h("h1", {}, "Holdings"),
+    h("div", { class: "stats" },
+      stat("Invested value", `₹${inr(a.invested, 0)}`),
+      stat("Paper cash", `₹${inr(a.cash, 0)}`),
+      stat("Account value", `₹${inr(a.equity, 0)}`),
+      stat("Total P&L", `${a.pnl >= 0 ? "+" : "-"}₹${inr(Math.abs(a.pnl), 0)}`, dir(a.pnl))),
+    a.holdings.length ? h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, ...["Instrument", "Qty", "Avg. cost", "LTP", "Cur. val", "P&L", "Net chg."].map((x, i) => h("th", { class: i ? "num" : "" }, x)))),
+      h("tbody", {}, a.holdings.map((r) => h("tr", {},
+        h("td", {}, h("strong", {}, r.ticker), h("br"), h("span", { class: "hint" }, r.name)),
+        h("td", { class: "num" }, r.qty), h("td", { class: "num" }, inr(r.avg)), h("td", { class: "num" }, inr(r.ltp)),
+        h("td", { class: "num" }, inr(r.value)),
+        h("td", { class: `num ${dir(r.pnl)}` }, signed(r.pnl)),
+        h("td", { class: `num ${dir(r.pnl)}` }, `${signed(r.pnl_pct * 100)}%`))))))
+      : h("div", { class: "empty" }, h("h2", {}, "No holdings yet"),
+        h("p", {}, "You start with ₹10,00,000 of paper money. Buy from the watchlist to build a position; the risk check keeps each stock under 10% and each sector under 25%."),
+        h("button", { class: "btn", onclick: () => show("desk") }, "Go to the dashboard")));
+}
+
 // ---------------------------------------------------------------- views
 
 function show(view) {
   for (const b of document.querySelectorAll(".view")) b.setAttribute("aria-current", b.dataset.view === view ? "page" : "false");
   for (const p of document.querySelectorAll("[data-panel]")) p.hidden = p.dataset.panel !== view;
-  if (view === "portfolio") renderPortfolio().catch((e) => $('[data-panel="portfolio"]').replaceChildren(h("p", { class: "bad-text" }, e.message)));
+  const fail = (sel) => (e) => $(sel).replaceChildren(h("p", { class: "bad-text" }, e.message));
+  if (view === "orders") renderOrders().catch(fail('[data-panel="orders"]'));
+  if (view === "holdings") renderHoldings().catch(fail('[data-panel="holdings"]'));
+  if (view === "portfolio") renderPortfolio().catch(fail('[data-panel="portfolio"]'));
   if (view === "drill" && !$('[data-panel="drill"]').childElementCount) renderDrill(null);
 }
+
+$("#search").addEventListener("input", (e) => { state.filter = e.target.value; renderRail(); });
+// Refresh quotes every minute (server caches market data for 15 minutes)
+setInterval(async () => {
+  try { state.quotes = await (await api("/api/quotes")).json(); renderIndices(); renderRail(); renderQuoteHead(); } catch {}
+}, 60_000);
 for (const b of document.querySelectorAll(".view")) b.addEventListener("click", () => show(b.dataset.view));
 
 // First paint: skeletons shaped like the real desk while live data loads

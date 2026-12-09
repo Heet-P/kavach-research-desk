@@ -184,3 +184,17 @@ def macro_doc(px: pd.DataFrame) -> Doc:
             f"NIFTY 50 1-month return: {_pct(n.iloc[-1], n.iloc[-21]):+.1f}%; 3-month return: {_pct(n.iloc[-1], n.iloc[-63]):+.1f}%.")
     return Doc(ticker="MACRO", kind="macro", title=f"NIFTY 50 snapshot ({date})", text=text,
                source="NSE via Yahoo Finance", trust=1, url="https://finance.yahoo.com/quote/%5ENSEI", published=date)
+
+
+INDICES = {"NIFTY 50": "^NSEI", "NIFTY BANK": "^NSEBANK", "SENSEX": "^BSESN"}
+
+
+def index_closes() -> pd.DataFrame:
+    """Recent daily closes for the headline indices shown in the top bar."""
+    raw = yf.download(list(INDICES.values()), period="10d", auto_adjust=True, progress=False)["Close"]
+    return raw.rename(columns={v: k for k, v in INDICES.items()}).dropna(how="all").ffill()
+
+
+def ohlc(ticker: str, period: str = "2y") -> pd.DataFrame:
+    """Daily open/high/low/close/volume for one NSE stock (for the chart)."""
+    return yf.Ticker(f"{ticker}.NS").history(period=period, auto_adjust=True)[["Open", "High", "Low", "Close", "Volume"]].dropna()

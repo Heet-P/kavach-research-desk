@@ -122,3 +122,27 @@ def build_portfolio(probs: dict[str, float], vols: dict[str, float], sectors: di
     if scale < 1:
         notes.append(f"Exposure scaled to {scale:.0%} so the worst scenario stays inside the {MAX_DRAWDOWN:.0%} drawdown limit.")
     return Portfolio({t: round(v, 4) for t, v in w.items()}, stress, scale, notes)
+
+
+def check_order(side: str, ticker: str, qty: int, prices: dict[str, float], holdings: dict[str, int],
+                cash: float, sectors: dict[str, str]) -> str | None:
+    """Pre-trade risk check for a paper order. None = allowed, else the reason it is rejected.
+    Same limits as the model portfolio, so a user cannot trade their way past the desk's risk rules."""
+    if qty <= 0:
+        return "Quantity must be at least 1."
+    value = qty * prices[ticker]
+    if side == "SELL":
+        return None if qty <= holdings.get(ticker, 0) else "You can only sell shares you hold (no short selling in paper trading)."
+    after = {**holdings, ticker: holdings.get(ticker, 0) + qty}
+    equity = cash + sum(q * prices[t] for t, q in holdings.items())
+    cash_after = cash - value
+    if cash_after < 0:
+        return f"Not enough paper cash: this order needs Rs {value:,.0f}, you have Rs {cash:,.0f}."
+    if cash_after < (1 - MAX_GROSS) * equity:
+        return f"Keeps less than {1 - MAX_GROSS:.0%} of the account in cash."
+    if after[ticker] * prices[ticker] > MAX_POSITION * equity:
+        return f"{ticker} would exceed {MAX_POSITION:.0%} of the account. Max you can buy now: {max(0, int((MAX_POSITION * equity - holdings.get(ticker, 0) * prices[ticker]) // prices[ticker]))} shares."
+    sector = sectors[ticker]
+    if sum(q * prices[t] for t, q in after.items() if sectors[t] == sector) > MAX_SECTOR * equity:
+        return f"{sector} sector would exceed {MAX_SECTOR:.0%} of the account."
+    return None
