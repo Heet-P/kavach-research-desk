@@ -169,14 +169,21 @@ def analyse(
         f"{r.upper()} (final position): {args[-1].summary}\n" + _claims_text([c for a in args for c in a.claims])
         for r, args in debate.items()
     )
-    prev = (
-        (
+    prev = ""
+    if previous:
+        # Tell the judge precisely what is new, so "what changed" is grounded in a diff, not a guess.
+        seen = {d.id for d in previous.used}
+        fresh = [d for d in used if d.id not in seen]
+        gone = [d for d in previous.used if d.id not in {u.id for u in used}]
+        delta = "\n".join(f"- NEW {d.id} ({d.source}, trust {d.trust}): {escape_for_prompt(d.title[:160])}" for d in fresh)
+        delta += "".join(f"\n- REMOVED {d.id}: {escape_for_prompt(d.title[:120])}" for d in gone)
+        prev = (
             f"\nPREVIOUS VERDICT ({previous.created}): {previous.headline}. Thesis: {previous.verdict.thesis}\n"
-            "Explain in what_changed exactly which new evidence moved the view and why (or why it did not)."
+            f"EVIDENCE CHANGES SINCE THEN:\n{delta or '- none: the evidence set is identical'}\n"
+            "In what_changed, address each NEW item by its id: say whether it moved the probability, in which direction "
+            "and why, or why it did not (for example because it repeats news already reflected). Never claim there is no "
+            "new evidence when NEW items are listed."
         )
-        if previous
-        else ""
-    )
     judge_sys = (
         f"You are the JUDGE of an equity research desk for {name} ({ticker}). Weigh the debate and form a balanced thesis "
         f"on whether it will outperform the NIFTY 50 over the next 20 trading days.\n{RULES}"

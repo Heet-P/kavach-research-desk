@@ -82,3 +82,24 @@ def test_judge_without_verified_reasons_cannot_move_probability():
 def test_guardrail_strips_promises():
     text, n = guardrail("Momentum is positive. Returns are guaranteed to double your money. Risks remain.")
     assert n == 1 and "guaranteed" not in text and "Risks remain." in text
+
+
+def test_rerun_tells_the_judge_exactly_which_evidence_is_new():
+    first = analyse("SBIN", "SBI", [MKT], p0=0.5, llm=FakeLLM())
+    hike = Doc(
+        ticker="MACRO",
+        kind="user",
+        title="RBI hikes repo rate by 50 bps",
+        text="The MPC raised the repo rate by 50 basis points.",
+        source="RBI",
+        trust=1,
+    )
+    llm = FakeLLM()
+    analyse("SBIN", "SBI", [MKT, hike], p0=0.5, llm=llm, previous=first)
+    judge_prompt = next(p for p in llm.prompts if "PREVIOUS VERDICT" in p)
+    assert f"NEW {hike.id}" in judge_prompt and "RBI hikes repo rate" in judge_prompt
+    assert f"NEW {MKT.id}" not in judge_prompt  # unchanged evidence is not reported as new
+
+    llm2 = FakeLLM()
+    analyse("SBIN", "SBI", [MKT], p0=0.5, llm=llm2, previous=first)
+    assert "none: the evidence set is identical" in next(p for p in llm2.prompts if "PREVIOUS VERDICT" in p)
