@@ -82,12 +82,13 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 | `desk/cite.py` | Citation and number verifier | **no** |
 | `desk/quant.py` | Base rate, calibration, sizing, limits, stress tests | **no** |
 | `desk/agents.py` | Debate, Judge, Explainer, guardrail filter | yes |
-| `desk/llm.py` | Gemini client: structured output, model discovery, back-off on 429/5xx, Pro→Flash degradation, token metering | – |
+| `desk/llm.py` | Gemini client: structured output, model discovery, back-off on 429/5xx, automatic Judge fallback, daily call cap, token metering | – |
 | `server.py` | FastAPI: per-session state, SSE debate stream, input validation, CSP and security headers | – |
 | `web/` | Framework-free frontend: no build step, untrusted text only ever set via `textContent` | – |
 
 **Engineering and cost:**
-- **Right model for each job:** the newest **Gemini Flash** handles the 6 debate calls, the Explainer and the firewall check, which are cheap and run in parallel. The newest **Gemini Pro** handles the Judge, the one call where reasoning quality decides the forecast. Model IDs are discovered from the API at startup.
+- **Model:** **Gemini 3.8 Flash**, Google's most capable Flash model, runs every agent. The Judge has its own model slot (`GEMINI_JUDGE_MODEL`) for a stronger reasoner. If that model is retired or unavailable for the key, the Judge falls back automatically instead of failing the analysis.
+- **Cost:** one full analysis is 8 calls and about 23k tokens, a few rupees. Identical evidence reuses the previous analysis at zero cost. A daily cap (`MAX_LLM_CALLS_PER_DAY`, default 300) stops a public demo link from draining credit.
 - 8 LLM calls per stock. Each round's three agents run in parallel. Market data is cached for 15 minutes. At most 4 analyses run at once to protect the quota.
 - A live **cost meter** (calls and tokens) sits in the header.
 
@@ -124,7 +125,7 @@ Without a key, the firewall, drill, live data and portfolio (on base rates) all 
 Every claim in the app links to the exact document, publisher, trust tier, date and passage it came from.
 
 ## Models and tools used (disclosure)
-- **LLM:** Google **Gemini** via the `google-genai` SDK. The newest **Gemini Pro** is the Judge. The newest **Gemini Flash** runs the Bull, Bear and Skeptic agents, the Explainer and the semantic firewall check. Model IDs are discovered automatically and can be overridden with `GEMINI_JUDGE_MODEL` and `GEMINI_MODEL`.
+- **LLM:** Google **Gemini** via the `google-genai` SDK. **Gemini 3.8 Flash** (`gemini-3.8-flash`) runs the Bull, Bear and Skeptic agents, the Judge, the Explainer and the semantic firewall check. The newest model is discovered automatically. Override with `GEMINI_MODEL`, or give the Judge a stronger model with `GEMINI_JUDGE_MODEL`.
 - **AI coding assistant:** this project was built with **Claude Code (Anthropic)** as a pair-programming assistant, as permitted by the hackathon rules.
 - **Libraries:** FastAPI, uvicorn, yfinance, pandas, numpy, pydantic, pypdf, pytest. The frontend uses no framework. Fonts are IBM Plex Sans and IBM Plex Sans Devanagari (Google Fonts).
 

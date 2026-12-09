@@ -96,3 +96,24 @@ def test_ssrf_blocked():
     assert not guard.public_url("http://169.254.169.254/latest/meta-data")
     assert not guard.public_url("http://localhost:8000/")
     assert not guard.public_url("file:///etc/passwd")
+
+
+def test_identical_evidence_reuses_analysis_without_new_llm_calls():
+    def run():
+        with client.stream("POST", "/api/analyse/SBIN", headers=H) as r:
+            return "".join(r.iter_text())
+    server.REUSE.clear()
+    run()
+    calls = len(server._llm.prompts)
+    assert '"reused"' in run()
+    assert len(server._llm.prompts) == calls  # second run cost nothing
+
+
+def test_daily_budget_cap_blocks_calls(monkeypatch):
+    from desk.llm import BudgetExceeded, Gemini
+    g = Gemini.__new__(Gemini)  # skip network setup; only the guard is under test
+    import threading
+    from datetime import date
+    g._lock, g.daily_cap, g._day, g._today, g.models = threading.Lock(), 1, date.today(), 1, {"fast": "x"}
+    with pytest.raises(BudgetExceeded):
+        g.json("s", "p", Doc)

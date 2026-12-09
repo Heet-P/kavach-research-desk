@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 
 from desk import data, guard, quant
 from desk.agents import DISCLAIMER, Analysis, analyse, semantic_check
+from desk.llm import BudgetExceeded
 from desk.models import Doc
 
 load_dotenv()  # local dev: read GEMINI_API_KEY from .env (gitignored); real env vars win
@@ -103,6 +104,8 @@ def base_docs(ticker: str) -> list[Doc]:
 _llm = None
 _llm_lock = threading.Lock()
 _analysis_slots = threading.BoundedSemaphore(4)  # cap concurrent desk runs: protects the API quota
+REUSE: dict[tuple, Analysis] = {}  # (ticker, usable doc ids) -> analysis; insertion-ordered for eviction
+_reuse_lock = threading.Lock()
 
 
 def llm():
@@ -251,7 +254,19 @@ def analyse_stream(ticker: Literal[tuple(TICKERS)], s: Session = Depends(session
         try:
             prev = (s.history.get(ticker) or [None])[-1]
             p0 = stats()["p0"][ticker]
-            a = analyse(ticker, data.name_of(ticker), feed(s, ticker), p0, m, previous=prev, emit=q.put)
+            docs = feed(s, ticker)
+            # Same stock + same usable evidence = same answer: reuse it instead of paying for 8 new LLM calls.
+            key = (ticker, frozenset(d.id for d in docs if d.status == "ok"))
+            with _reuse_lock:
+                a = REUSE.get(key)
+            if a is not None:
+                q.put({"type": "reused"})
+            else:
+                a = analyse(ticker, data.name_of(ticker), docs, p0, m, previous=prev, emit=q.put)
+                with _reuse_lock:
+                    REUSE[key] = a
+                    while len(REUSE) > 200:
+                        REUSE.pop(next(iter(REUSE)))  # drop oldest
             s.history.setdefault(ticker, []).append(a)
             px = prices()
             s.ledger.append({"made": a.created, "ticker": ticker, "forecast": a.headline,
@@ -260,6 +275,8 @@ def analyse_stream(ticker: Literal[tuple(TICKERS)], s: Session = Depends(session
                              "nifty_at": round(float(px["NIFTY"].iloc[-1]), 2),
                              "resolves": (datetime.now() + timedelta(days=28)).strftime("%Y-%m-%d")})
             q.put({"type": "done", "analysis": analysis_json(a, prev), "meter": meter()})
+        except BudgetExceeded as exc:
+            q.put({"type": "error", "message": f"{exc} The feed, firewall, drill and portfolio still work."})
         except Exception as exc:  # surface a readable error to the UI instead of a dead stream
             q.put({"type": "error", "message": f"Analysis failed: {type(exc).__name__}: {str(exc)[:200]}"})
         finally:

@@ -273,7 +273,14 @@ function onEvent(ev) {
   if (ev.type === "judge") L.stage = "The judge is weighing the verified claims";
   if (ev.type === "explainer") L.stage = "Writing the plain-language explanation";
   if (ev.type === "error") { state.live = null; load().then(() => $("#desk").prepend(h("p", { class: "bad-text", role: "alert" }, ev.message))); return; }
-  if (ev.type === "done") { state.live = null; renderMeter(ev.meter); cite = citer(); load(); return; }
+  if (ev.type === "reused") L.reused = true;
+  if (ev.type === "done") {
+    const reused = L.reused;
+    state.live = null; renderMeter(ev.meter); cite = citer();
+    load().then(() => reused && $("#desk .head").after(h("p", { class: "hint", role: "status" },
+      "Nothing in the evidence changed since this stock was last analysed, so the desk reused that result instead of spending new AI calls. Add an item to the feed to trigger a fresh debate.")));
+    return;
+  }
   renderDesk();
 }
 
