@@ -4,7 +4,7 @@
 
 **Live demo:** https://kavach-jt2g.onrender.com (the free tier sleeps when idle; the first load can take about a minute)
 
-> *Kavach (कवच) = armour.* Built for **PromptWaves × PromptWars** (jsmyn.labs), problem statement **"Signal in the noise"**.
+> *Kavach (कवच) = armour.* Built for **PromptWaves** (jsmyn.labs), problem statement **"Signal in the noise"**.
 
 Kavach is a multi-agent equity research desk for first-time Indian investors. It researches 12 NSE stocks on live data. Bull, Bear and Skeptic agents debate each one, and a Judge commits to a **probabilistic forecast** ("58% probability HDFCBANK beats the NIFTY 50 over the next 4 weeks"). Every claim is **cited and checked in code**. Rumours and prompt injections are **refused**. The desk then builds a **risk-managed paper portfolio** and explains everything in plain English and Hindi, with voice playback.
 
