@@ -7,8 +7,10 @@
 
 Anything else is treated as a hallucination: dropped, counted, and shown to the user.
 """
+
 from __future__ import annotations
 
+import contextlib
 import re
 from difflib import SequenceMatcher
 
@@ -37,10 +39,8 @@ def quote_in(quote: str, text: str) -> bool:
 def _numbers(s: str) -> list[float]:
     out = []
     for raw in NUM.findall(s):
-        try:
+        with contextlib.suppress(ValueError):  # e.g. a lone "-" or ","
             out.append(float(raw.replace(",", "")))
-        except ValueError:
-            pass
     return out
 
 
@@ -50,7 +50,7 @@ def _material_numbers(statement: str) -> list[float]:
     out = []
     for m in NUM.finditer(statement):
         x = float(m.group(0).replace(",", "") or 0)
-        after, before = statement[m.end():m.end() + 2], statement[max(0, m.start() - 4):m.start()].lower()
+        after, before = statement[m.end() : m.end() + 2], statement[max(0, m.start() - 4) : m.start()].lower()
         money_or_pct = "%" in after or "rs" in before or "₹" in before
         if money_or_pct or not (x.is_integer() and (abs(x) <= 12 or 1990 <= x <= 2100)):
             out.append(x)

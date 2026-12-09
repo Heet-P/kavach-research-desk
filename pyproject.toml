@@ -1,0 +1,22 @@
+[project]
+name = "kavach-research-desk"
+version = "1.0.0"
+description = "Multi-agent AI research desk for Indian stocks: cited, manipulation-resistant, risk-managed (paper only)."
+requires-python = ">=3.12"
+license = { text = "MIT" }
+
+[tool.ruff]
+line-length = 130
+target-version = "py312"
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, bugbear, isort, pyupgrade, simplify, and bandit security checks
+select = ["E", "F", "W", "B", "I", "UP", "SIM", "S"]
+# S310: URLs are scheme-checked (public_url) before opening. E501: `ruff format` owns line length.
+ignore = ["S310", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "E731"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

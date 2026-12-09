@@ -5,12 +5,12 @@ The LLM never sizes positions and never picks a probability from thin air:
 where base_rate is the empirical frequency of this stock beating NIFTY 50 over
 20-trading-day windows, shrunk toward 50% by the number of independent windows.
 """
+
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
 
-import numpy as np
 import pandas as pd
 
 HORIZON = 20
@@ -28,8 +28,17 @@ MIN_EDGE_P = 0.55  # only hold names we think beat the index with >=55% probabil
 # Sector moves for a +50bp surprise RBI repo hike. ponytail: hand-set, documented
 # assumptions (rate-sensitive lenders/realty hit hardest, IT/pharma insulated);
 # upgrade path: regress sector returns on past MPC surprise days.
-RATE_SHOCK = {"Banks": -0.04, "NBFC": -0.08, "Realty": -0.10, "Auto": -0.05, "FMCG": -0.02,
-              "Energy": -0.03, "IT": 0.0, "Pharma": -0.01, "Other": -0.04}
+RATE_SHOCK = {
+    "Banks": -0.04,
+    "NBFC": -0.08,
+    "Realty": -0.10,
+    "Auto": -0.05,
+    "FMCG": -0.02,
+    "Energy": -0.03,
+    "IT": 0.0,
+    "Pharma": -0.01,
+    "Other": -0.04,
+}
 
 
 def logit(p: float) -> float:
@@ -79,8 +88,7 @@ def _apply_sector_cap(w: dict[str, float], sectors: dict[str, str]) -> dict[str,
     return out
 
 
-def stress_returns(w: dict[str, float], sectors: dict[str, str], betas: dict[str, float],
-                   rets: pd.DataFrame) -> dict[str, float]:
+def stress_returns(w: dict[str, float], sectors: dict[str, str], betas: dict[str, float], rets: pd.DataFrame) -> dict[str, float]:
     if not w:
         return {}
     biggest = max(w, key=w.get)
@@ -95,8 +103,9 @@ def stress_returns(w: dict[str, float], sectors: dict[str, str], betas: dict[str
     }
 
 
-def build_portfolio(probs: dict[str, float], vols: dict[str, float], sectors: dict[str, str],
-                    betas: dict[str, float], rets: pd.DataFrame) -> Portfolio:
+def build_portfolio(
+    probs: dict[str, float], vols: dict[str, float], sectors: dict[str, str], betas: dict[str, float], rets: pd.DataFrame
+) -> Portfolio:
     """Edge-over-volatility sizing, then position cap, sector cap, gross cap, then
     scale everything down until every stress scenario stays inside MAX_DRAWDOWN."""
     notes = []
@@ -124,15 +133,18 @@ def build_portfolio(probs: dict[str, float], vols: dict[str, float], sectors: di
     return Portfolio({t: round(v, 4) for t, v in w.items()}, stress, scale, notes)
 
 
-def check_order(side: str, ticker: str, qty: int, prices: dict[str, float], holdings: dict[str, int],
-                cash: float, sectors: dict[str, str]) -> str | None:
+def check_order(
+    side: str, ticker: str, qty: int, prices: dict[str, float], holdings: dict[str, int], cash: float, sectors: dict[str, str]
+) -> str | None:
     """Pre-trade risk check for a paper order. None = allowed, else the reason it is rejected.
     Same limits as the model portfolio, so a user cannot trade their way past the desk's risk rules."""
     if qty <= 0:
         return "Quantity must be at least 1."
     value = qty * prices[ticker]
     if side == "SELL":
-        return None if qty <= holdings.get(ticker, 0) else "You can only sell shares you hold (no short selling in paper trading)."
+        return (
+            None if qty <= holdings.get(ticker, 0) else "You can only sell shares you hold (no short selling in paper trading)."
+        )
     after = {**holdings, ticker: holdings.get(ticker, 0) + qty}
     equity = cash + sum(q * prices[t] for t, q in holdings.items())
     cash_after = cash - value

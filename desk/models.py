@@ -6,6 +6,7 @@ Two families live here:
     These are passed to Gemini as `response_schema`, so the model is forced to
     return JSON that validates against them; there is no free-text parsing.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -35,11 +36,12 @@ class Doc(BaseModel):
         # Content-addressed id: the same document always gets the same id, so
         # citations stay stable across reruns and duplicates collapse naturally.
         if not self.id:
-            digest = hashlib.sha1(f"{self.ticker}|{self.title}|{self.text}".encode()).hexdigest()
+            digest = hashlib.sha256(f"{self.ticker}|{self.title}|{self.text}".encode()).hexdigest()
             self.id = "D" + digest[:6]
 
 
 # ---------- LLM output schemas ----------
+
 
 class Citation(BaseModel):
     doc_id: str = Field(description="id attribute of the <doc> the quote comes from")

@@ -1,5 +1,9 @@
 # 🛡️ Kavach: an AI research desk that is right, sourced and hard to fool
 
+[![CI](https://github.com/Heet-P/kavach-research-desk/actions/workflows/ci.yml/badge.svg)](https://github.com/Heet-P/kavach-research-desk/actions/workflows/ci.yml) ![Python 3.13](https://img.shields.io/badge/python-3.13-blue) ![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
+**Live demo:** https://kavach-jt2g.onrender.com (the free tier sleeps when idle; the first load can take about a minute)
+
 > *Kavach (कवच) = armour.* Built for **PromptWaves × PromptWars** (jsmyn.labs), problem statement **"Signal in the noise"**.
 
 Kavach is a multi-agent equity research desk for first-time Indian investors. It researches 12 NSE stocks on live data. Bull, Bear and Skeptic agents debate each one, and a Judge commits to a **probabilistic forecast** ("58% probability HDFCBANK beats the NIFTY 50 over the next 4 weeks"). Every claim is **cited and checked in code**. Rumours and prompt injections are **refused**. The desk then builds a **risk-managed paper portfolio** and explains everything in plain English and Hindi, with voice playback.
@@ -109,6 +113,8 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 ### Security
 - **Untrusted text:** quarantined text never reaches a model. The frontend never uses `innerHTML` for data. A strict **Content-Security-Policy** (`script-src 'self'`, no inline styles or scripts) is set, along with `nosniff` and `no-referrer`.
 - **SSRF:** user-supplied URLs are fetched only if every resolved IP is public. Localhost, private ranges and cloud metadata are blocked, and every redirect hop is re-checked.
+- **Rate limiting:** every write endpoint (feed, analysis, orders, drill) has a per-IP sliding-window limit. It's keyed by address, so rotating session IDs doesn't get around it. A daily LLM-call cap backs it up.
+- **Safe parsing:** all XML from the network goes through `defusedxml`, so a compromised feed can't use entity expansion or external entities. HTML is reduced to visible text before use.
 - **Input limits:** inputs are validated at the boundary (ticker allow-list, length limits, a session-ID pattern). Uploads are capped at 5 MB and must be `.txt`, `.md`, `.html` or `.pdf`.
 - **Isolation:** each browser session has its own feed and history, so concurrent judges never see each other's items. Sessions are evicted least-recently-used.
 - **Secrets:** the API key is read from the environment only and is never sent to the browser. The container runs as a non-root user.
@@ -118,16 +124,17 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 ## Run it
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # runtime deps + pytest, ruff
 cp .env.example .env              # add your free key: https://aistudio.google.com/apikey
 uvicorn server:app --port 8080     # open http://localhost:8080
-python -m pytest -q                # 53 tests, no network or key needed
+python -m pytest -q                # 56 tests, no network or key needed
+ruff check . && ruff format --check .   # lint (incl. bandit security rules) + format
 ```
 Or use Docker: `docker build -t kavach . && docker run -p 8080:8080 -e GEMINI_API_KEY=... kavach`.
 Without a key, the firewall, drill, live data and portfolio (on base rates) all still work. API docs are at `/api/docs`.
 
 ## Tests
-`tests/` covers all three Market Shock scenarios, hidden HTML and zero-width injection, coordinated hype, independent corroboration, URL-over-name trust, fabricated quotes and hallucinated numbers, the rule that hallucinations never reach later rounds, the rule that the Judge can't move the probability without verified evidence, every portfolio limit including forced de-risking, and the promissory-language filter. The LLM is mocked, so tests are deterministic.
+CI runs `ruff` (pyflakes, bugbear, bandit security rules, import order) and the full test suite on every push. `tests/` covers all three Market Shock scenarios, hidden HTML and zero-width injection, coordinated hype, independent corroboration, URL-over-name trust, fabricated quotes and hallucinated numbers, the rule that hallucinations never reach later rounds, the rule that the Judge can't move the probability without verified evidence, every portfolio limit including forced de-risking, and the promissory-language filter. The LLM is mocked, so tests are deterministic.
 
 ## Data sources
 All free and public. Every source is shown live in the app, with a green or red health dot under **Live feed**.

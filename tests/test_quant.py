@@ -56,7 +56,7 @@ def test_order_risk_checks():
     px = {"A": 100.0, "B": 100.0, "C": 50.0, "D": 100.0}
     sec = {"A": "Banks", "B": "Banks", "C": "IT", "D": "Banks"}
     cash = 100_000.0
-    assert quant.check_order("BUY", "A", 100, px, {}, cash, sec) is None          # 10% exactly
+    assert quant.check_order("BUY", "A", 100, px, {}, cash, sec) is None  # 10% exactly
     assert "exceed 10%" in quant.check_order("BUY", "A", 101, px, {}, cash, sec)
     # equity 100k with 20k already in Banks: a 6k bank buy passes the 10% name cap but breaks the 25% sector cap
     assert "sector" in quant.check_order("BUY", "D", 60, px, {"A": 100, "B": 100}, 80_000.0, sec)

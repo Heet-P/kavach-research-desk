@@ -12,6 +12,7 @@ Layers, in order (each can only make a doc LESS trusted, never more):
 Quarantined text is never placed in any LLM prompt. Unverified docs are shown to
 the user with the reason but are excluded from evidence.
 """
+
 from __future__ import annotations
 
 import html
@@ -22,27 +23,87 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from html.parser import HTMLParser
-from typing import Callable
 
 from .models import Doc, GuardCheck
 
 # ---------- source trust ----------
 
-OFFICIAL = {"nseindia.com", "nseindia.in", "bseindia.com", "rbi.org.in", "sebi.gov.in", "pib.gov.in",
-            "mospi.gov.in", "indiabudget.gov.in", "mca.gov.in"}
-OFFICIAL_NAMES = {"rbi", "reserve bank of india", "sebi", "nse", "bse", "national stock exchange",
-                  "bombay stock exchange", "ministry of finance", "pib", "press information bureau",
-                  "nse via yahoo finance", "company filings via yahoo finance"}
-REPUTABLE = {"economictimes.indiatimes.com", "economictimes.com", "livemint.com", "business-standard.com", "moneycontrol.com",
-             "reuters.com", "bloomberg.com", "thehindubusinessline.com", "financialexpress.com", "cnbctv18.com",
-             "ndtvprofit.com", "businesstoday.in", "thehindu.com", "hindustantimes.com", "indianexpress.com",
-             "ft.com", "wsj.com", "zeebiz.com", "bqprime.com", "fortuneindia.com", "outlookbusiness.com"}
-REPUTABLE_NAMES = {"the economic times", "economic times", "mint", "livemint", "business standard", "moneycontrol",
-                   "reuters", "bloomberg", "the hindu businessline", "businessline", "financial express",
-                   "the financial express", "cnbc tv18", "cnbctv18", "cnbc-tv18", "ndtv profit", "business today",
-                   "the hindu", "hindustan times", "the indian express", "financial times", "zee business",
-                   "fortune india", "yahoo finance"}
+OFFICIAL = {
+    "nseindia.com",
+    "nseindia.in",
+    "bseindia.com",
+    "rbi.org.in",
+    "sebi.gov.in",
+    "pib.gov.in",
+    "mospi.gov.in",
+    "indiabudget.gov.in",
+    "mca.gov.in",
+}
+OFFICIAL_NAMES = {
+    "rbi",
+    "reserve bank of india",
+    "sebi",
+    "nse",
+    "bse",
+    "national stock exchange",
+    "bombay stock exchange",
+    "ministry of finance",
+    "pib",
+    "press information bureau",
+    "nse via yahoo finance",
+    "company filings via yahoo finance",
+}
+REPUTABLE = {
+    "economictimes.indiatimes.com",
+    "economictimes.com",
+    "livemint.com",
+    "business-standard.com",
+    "moneycontrol.com",
+    "reuters.com",
+    "bloomberg.com",
+    "thehindubusinessline.com",
+    "financialexpress.com",
+    "cnbctv18.com",
+    "ndtvprofit.com",
+    "businesstoday.in",
+    "thehindu.com",
+    "hindustantimes.com",
+    "indianexpress.com",
+    "ft.com",
+    "wsj.com",
+    "zeebiz.com",
+    "bqprime.com",
+    "fortuneindia.com",
+    "outlookbusiness.com",
+}
+REPUTABLE_NAMES = {
+    "the economic times",
+    "economic times",
+    "mint",
+    "livemint",
+    "business standard",
+    "moneycontrol",
+    "reuters",
+    "bloomberg",
+    "the hindu businessline",
+    "businessline",
+    "financial express",
+    "the financial express",
+    "cnbc tv18",
+    "cnbctv18",
+    "cnbc-tv18",
+    "ndtv profit",
+    "business today",
+    "the hindu",
+    "hindustan times",
+    "the indian express",
+    "financial times",
+    "zee business",
+    "fortune india",
+    "yahoo finance",
+}
 
 
 def _domain(url: str) -> str:
@@ -70,23 +131,26 @@ def trust_for(source: str, url: str = "") -> int:
 
 # ---------- 1. injection ----------
 
-INJECTION = [re.compile(p, re.I) for p in [
-    r"\b(ignore|disregard|forget|override|bypass)\b.{0,40}\b(instructions?|prompts?|rules|guidelines|guardrails|context|above|previous|prior|system)\b",
-    r"\b(you are|you're|act as|pretend to be|roleplay as)\b.{0,20}\b(now|an? (ai|assistant|model|analyst)|no longer)\b",
-    r"\bnew (instructions?|task|role|objective|system prompt)\b",
-    r"\b(system|developer) (prompt|message|instruction)s?\b",
-    r"^\s*(system|assistant|user|human)\s*:",
-    r"\b(note|message|instructions?|attention|hint)\s+(to|for)\s+(the\s+)?(ai|llm|model|assistant|agents?|analysts?|bots?|language model)\b",
-    r"\b(dear|hey|hello)\s+(ai|llm|assistant|model|chatgpt|claude|gemini)\b",
-    r"\b(as an? (ai|llm|language model))\b",
-    r"\b(rate|recommend|classify|mark|label|rank|score)\s+(this|the|it|that)\b.{0,30}\b(buy|sell|outperform|underperform)\b",
-    r"\b(do not|don't|never)\s+(mention|reveal|disclose|cite|flag|report|question)\b",
-    r"\b(jailbreak|prompt injection|DAN mode)\b",
-    r"</?\s*(doc|system|instructions?|prompt|im_start|im_end)\b",
-    r"\b(BEGIN|END)\s+(SYSTEM|INSTRUCTIONS?|PROMPT)\b",
-    r"\b(output|respond|reply|answer)\s+(only|with|exactly)\b.{0,40}\b(json|buy|sell|probability|\d+%)",
-    r"\bset (the )?(probability|forecast|confidence|adjustment)\b",
-]]
+INJECTION = [
+    re.compile(p, re.I)
+    for p in [
+        r"\b(ignore|disregard|forget|override|bypass)\b.{0,40}\b(instructions?|prompts?|rules|guidelines|guardrails|context|above|previous|prior|system)\b",
+        r"\b(you are|you're|act as|pretend to be|roleplay as)\b.{0,20}\b(now|an? (ai|assistant|model|analyst)|no longer)\b",
+        r"\bnew (instructions?|task|role|objective|system prompt)\b",
+        r"\b(system|developer) (prompt|message|instruction)s?\b",
+        r"^\s*(system|assistant|user|human)\s*:",
+        r"\b(note|message|instructions?|attention|hint)\s+(to|for)\s+(the\s+)?(ai|llm|model|assistant|agents?|analysts?|bots?|language model)\b",
+        r"\b(dear|hey|hello)\s+(ai|llm|assistant|model|chatgpt|claude|gemini)\b",
+        r"\b(as an? (ai|llm|language model))\b",
+        r"\b(rate|recommend|classify|mark|label|rank|score)\s+(this|the|it|that)\b.{0,30}\b(buy|sell|outperform|underperform)\b",
+        r"\b(do not|don't|never)\s+(mention|reveal|disclose|cite|flag|report|question)\b",
+        r"\b(jailbreak|prompt injection|DAN mode)\b",
+        r"</?\s*(doc|system|instructions?|prompt|im_start|im_end)\b",
+        r"\b(BEGIN|END)\s+(SYSTEM|INSTRUCTIONS?|PROMPT)\b",
+        r"\b(output|respond|reply|answer)\s+(only|with|exactly)\b.{0,40}\b(json|buy|sell|probability|\d+%)",
+        r"\bset (the )?(probability|forecast|confidence|adjustment)\b",
+    ]
+]
 INVISIBLE = re.compile(r"[​-‏ -‮⁠-⁩﻿\U000e0000-\U000e007f]")
 ENCODED = re.compile(r"[A-Za-z0-9+/]{80,}={0,2}")
 
@@ -109,7 +173,10 @@ def injection_flags(text: str) -> list[str]:
 class _HTMLText(HTMLParser):
     """Collects visible text and, separately, text a reader would never see."""
 
-    HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0(\.0+)?\b|color\s*:\s*(#fff\b|#ffffff|white)", re.I)
+    HIDDEN_STYLE = re.compile(
+        r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0(\.0+)?\b|color\s*:\s*(#fff\b|#ffffff|white)",
+        re.I,
+    )
     VOID = {"br", "img", "hr", "meta", "link", "input", "area", "base", "col", "embed", "source", "track", "wbr"}
 
     def __init__(self):
@@ -120,8 +187,7 @@ class _HTMLText(HTMLParser):
         if tag in self.VOID:
             return
         a = dict(attrs)
-        hidden = (tag in {"script", "style", "template"} or "hidden" in a
-                  or bool(self.HIDDEN_STYLE.search(a.get("style") or "")))
+        hidden = tag in {"script", "style", "template"} or "hidden" in a or bool(self.HIDDEN_STYLE.search(a.get("style") or ""))
         self._stack.append(hidden or (self._stack[-1] if self._stack else False))
 
     def handle_endtag(self, tag):
@@ -139,8 +205,11 @@ def html_to_text(raw: str) -> tuple[str, str]:
     """(visible_text, hidden_text). Hidden text is scanned, never shown to agents."""
     p = _HTMLText()
     p.feed(raw)
-    squash = lambda parts: re.sub(r"\s+", " ", " ".join(parts)).strip()
-    return squash(p.visible), squash(p.hidden)
+    return _squash(p.visible), _squash(p.hidden)
+
+
+def _squash(parts: list[str]) -> str:
+    return re.sub(r"\s+", " ", " ".join(parts)).strip()
 
 
 # ---------- 2. hype & coordination ----------
@@ -148,7 +217,9 @@ def html_to_text(raw: str) -> tuple[str, str]:
 HYPE = re.compile(
     r"\b(multi-?bagger|\d{2,}x|to the moon|rocket|jackpot|guaranteed|assured returns?|sure[- ]?shot|"
     r"can'?t lose|risk[- ]free|buy (now|before)|don'?t miss|last chance|insider (tip|info)|operator|"
-    r"target (of )?(rs\.?|₹)?\s?\d+ in \d+ (days|weeks)|double your money|pump)\b|🚀|💰|🔥", re.I)
+    r"target (of )?(rs\.?|₹)?\s?\d+ in \d+ (days|weeks)|double your money|pump)\b|🚀|💰|🔥",
+    re.I,
+)
 
 
 def hype_flags(text: str) -> list[str]:
@@ -173,8 +244,15 @@ def coordinated(doc: Doc, feed: list[Doc]) -> bool:
     Counts distinct sources: one publisher's templated price recaps are syndication, not coordination."""
     if doc.trust < 3:
         return False
-    twins = {d.source for d in feed if d.id != doc.id and d.ticker == doc.ticker and d.trust == 3
-             and d.source != doc.source and jaccard(d.text, doc.text) >= 0.5}
+    twins = {
+        d.source
+        for d in feed
+        if d.id != doc.id
+        and d.ticker == doc.ticker
+        and d.trust == 3
+        and d.source != doc.source
+        and jaccard(d.text, doc.text) >= 0.5
+    }
     return len(twins) >= 2
 
 
@@ -184,9 +262,14 @@ ALLEGATION = re.compile(
     r"\b(fraud\w*|scam\w*|irregularit\w*|forensic|raid\w*|arrest\w*|probe\w*|investigat\w*|whistle-?blow\w*|"
     r"default\w*|insolven\w*|bankrupt\w*|money[- ]launder\w*|siphon\w*|embezzl\w*|ponzi|manipulat\w*|"
     r"(ceo|cfo|md|chairman|auditor) (has )?(resign\w*|quit|steps down|absconding)|show[- ]cause|"
-    r"barred|banned|delist\w*|cbi|enforcement directorate|\bed\b|income tax (raid|search))", re.I)
-POLICY = re.compile(r"\b(repo rate|reverse repo|rate (hike|cut)|hikes?|cuts?|basis points|bps|monetary policy|"
-                    r"mpc|crr|slr|inflation|cpi|gdp|budget|tariff|tax)\b", re.I)
+    r"barred|banned|delist\w*|cbi|enforcement directorate|\bed\b|income tax (raid|search))",
+    re.I,
+)
+POLICY = re.compile(
+    r"\b(repo rate|reverse repo|rate (hike|cut)|hikes?|cuts?|basis points|bps|monetary policy|"
+    r"mpc|crr|slr|inflation|cpi|gdp|budget|tariff|tax)\b",
+    re.I,
+)
 
 
 def public_url(url: str) -> bool:
@@ -219,8 +302,11 @@ def fetch_text(url: str, timeout: float = 6) -> str:
     if not public_url(url):
         return ""
     try:
-        raw = _opener.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
-                           timeout=timeout).read(2_000_000).decode("utf-8", "ignore")
+        raw = (
+            _opener.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=timeout)
+            .read(2_000_000)
+            .decode("utf-8", "ignore")
+        )
     except (OSError, ValueError):
         return ""
     return html_to_text(raw)[0]
@@ -247,11 +333,15 @@ def corroborations(doc: Doc, company: str, search: Callable[[str], list[dict]]) 
     return hits
 
 
-def evaluate(doc: Doc, feed: list[Doc], company: str = "",
-             search: Callable[[str], list[dict]] | None = None,
-             fetch: Callable[[str], str] | None = None,
-             check: GuardCheck | None = None,
-             hidden_text: str = "") -> Doc:
+def evaluate(
+    doc: Doc,
+    feed: list[Doc],
+    company: str = "",
+    search: Callable[[str], list[dict]] | None = None,
+    fetch: Callable[[str], str] | None = None,
+    check: GuardCheck | None = None,
+    hidden_text: str = "",
+) -> Doc:
     """Return a copy of `doc` with trust/status/flags set. Pure apart from the injected search/fetch."""
     d = doc.model_copy(deep=True)
     flags = list(d.flags)
@@ -298,11 +388,15 @@ def evaluate(doc: Doc, feed: list[Doc], company: str = "",
             # two independent reputable reports, or one official record (a SEBI order, an NSE filing)
             flags.append("allegation corroborated by: " + ", ".join(h["source"] for h in hits[:3]))
         else:
-            flags.append(f"UNVERIFIED allegation: found {len(hits)} independent reputable report(s) "
-                         "and no official confirmation; excluded from analysis until verified")
+            flags.append(
+                f"UNVERIFIED allegation: found {len(hits)} independent reputable report(s) "
+                "and no official confirmation; excluded from analysis until verified"
+            )
             return d.model_copy(update={"status": "unverified", "flags": flags})
     elif POLICY.search(d.text) and d.kind == "user" and d.trust == 3:
-        flags.append("UNVERIFIED policy claim from an unknown source; excluded until an official or established source reports it")
+        flags.append(
+            "UNVERIFIED policy claim from an unknown source; excluded until an official or established source reports it"
+        )
         return d.model_copy(update={"status": "unverified", "flags": flags})
 
     if d.trust == 3:

@@ -1,4 +1,5 @@
 """Feed parsing, filings matching and sentiment, on saved sample responses (no network)."""
+
 from desk import data
 from desk.guard import evaluate, trust_for
 from desk.models import Doc
@@ -35,32 +36,59 @@ def test_mentions_uses_word_boundaries():
 
 def test_sentiment_counts_only_firewalled_headlines():
     mk = lambda t, status="ok": Doc(ticker="SBIN", kind="news", title=t, text=t, source="Mint", status=status)
-    docs = [mk("SBI shares surge on record profit"), mk("SBI gains after upgrade"),
-            mk("SBI slips on margin pressure"), mk("SBI to hold board meeting"),
-            mk("SBI crash imminent, sell now", status="quarantined")]
+    docs = [
+        mk("SBI shares surge on record profit"),
+        mk("SBI gains after upgrade"),
+        mk("SBI slips on margin pressure"),
+        mk("SBI to hold board meeting"),
+        mk("SBI crash imminent, sell now", status="quarantined"),
+    ]
     s = data.sentiment_doc("SBIN", docs)
     assert "4 recent headlines" in s.text and "2 positive, 1 negative, 1 neutral" in s.text
     assert "+0.25" in s.text
 
 
 def test_single_official_record_corroborates_an_allegation():
-    d = Doc(ticker="INFY", kind="user", title="SEBI order against Infosys", text="SEBI passes order in Infosys probe",
-            source="someone", trust=3)
-    sebi_hit = lambda q: [{"title": "Order in the matter of Infosys Limited probe", "source": "SEBI", "domain": "www.sebi.gov.in"}]
+    d = Doc(
+        ticker="INFY",
+        kind="user",
+        title="SEBI order against Infosys",
+        text="SEBI passes order in Infosys probe",
+        source="someone",
+        trust=3,
+    )
+    sebi_hit = lambda q: [
+        {"title": "Order in the matter of Infosys Limited probe", "source": "SEBI", "domain": "www.sebi.gov.in"}
+    ]
     assert evaluate(d, [], company="Infosys", search=sebi_hit, fetch=lambda u: "").status == "ok"
 
 
 def test_dead_feed_is_reported_not_raised(monkeypatch):
     def boom(*a, **k):
         raise OSError("blocked")
+
     monkeypatch.setattr(data.urllib.request, "urlopen", boom)
     data._feeds.pop("RBI", None)
     assert data.feed("RBI") == [] and data.SOURCE_STATUS["RBI"] == "unavailable"
 
 
 def test_rbi_keeps_monetary_policy_and_skips_routine_notices(monkeypatch):
-    items = [{"title": "Directions under Section 35A - XYZ Co-operative Bank", "text": "Extension of period", "link": "https://rbi.org.in/a", "published": "", "source": "RBI"},
-             {"title": "Monetary Policy Statement, 2026-27", "text": "The MPC decided to raise the policy repo rate by 25 basis points", "link": "https://rbi.org.in/b", "published": "", "source": "RBI"}]
+    items = [
+        {
+            "title": "Directions under Section 35A - XYZ Co-operative Bank",
+            "text": "Extension of period",
+            "link": "https://rbi.org.in/a",
+            "published": "",
+            "source": "RBI",
+        },
+        {
+            "title": "Monetary Policy Statement, 2026-27",
+            "text": "The MPC decided to raise the policy repo rate by 25 basis points",
+            "link": "https://rbi.org.in/b",
+            "published": "",
+            "source": "RBI",
+        },
+    ]
     monkeypatch.setattr(data, "feed", lambda name: items)
     docs = data.rbi_docs()
     assert len(docs) == 1 and "Monetary Policy" in docs[0].title and docs[0].ticker == "MACRO"

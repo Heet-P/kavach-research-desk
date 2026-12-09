@@ -1,29 +1,39 @@
 """Live Indian market data -> Docs.
 
 Sources (all free, no key):
-  * yfinance  - NSE prices (.NS), NIFTY 50 (^NSEI), fundamentals, company news
-  * Google News RSS (en-IN) - headlines with publisher attribution
+  * yfinance  - NSE prices (.NS), indices, fundamentals, company news
+  * NSE announcements, RBI and SEBI RSS - official filings, policy, orders
+  * The Economic Times, Mint and Google News RSS - established-media headlines
 
 Numbers are computed here, in code, and written into Docs as plain sentences.
 Agents may only quote these sentences, so every figure on screen is traceable
 to a deterministic computation over exchange data.
+
+All XML from the network is parsed with defusedxml (no entity expansion, no
+external entities), so a compromised feed cannot attack the parser.
 """
+
 from __future__ import annotations
 
+import contextlib
+import logging
 import re
 import time
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
+import defusedxml.ElementTree as ET
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from defusedxml import DefusedXmlException
 
 from .guard import trust_for
 from .models import Doc
+
+log = logging.getLogger(__name__)
 
 BENCHMARK = "^NSEI"
 HORIZON_DAYS = 20  # ~4 trading weeks: the forecast horizon used everywhere
@@ -87,9 +97,16 @@ def market_doc(ticker: str, px: pd.DataFrame) -> Doc:
         f"{ticker} price is {_pct(last, s.iloc[-50:].mean()):+.1f}% versus its 50-day average and {_pct(last, s.iloc[-200:].mean()):+.1f}% versus its 200-day average.",
         f"{ticker} annualised volatility over 1 year is {vol:.1f}% and beta to NIFTY 50 is {beta:.2f}.",
     ]
-    return Doc(ticker=ticker, kind="market_data", title=f"{ticker} price statistics ({date})",
-               text="\n".join(lines), source="NSE via Yahoo Finance", trust=1,
-               url=f"https://finance.yahoo.com/quote/{ticker}.NS", published=date)
+    return Doc(
+        ticker=ticker,
+        kind="market_data",
+        title=f"{ticker} price statistics ({date})",
+        text="\n".join(lines),
+        source="NSE via Yahoo Finance",
+        trust=1,
+        url=f"https://finance.yahoo.com/quote/{ticker}.NS",
+        published=date,
+    )
 
 
 _FUND_FIELDS = [
@@ -111,8 +128,9 @@ def fundamentals_doc(ticker: str) -> Doc | None:
         info = t.info or {}
     except Exception:  # yfinance raises on transient Yahoo errors; fundamentals are optional
         return None
-    lines = [f"{ticker} {label} is {fmt.format(info[k])}." for k, label, fmt in _FUND_FIELDS
-             if isinstance(info.get(k), (int, float))]
+    lines = [
+        f"{ticker} {label} is {fmt.format(info[k])}." for k, label, fmt in _FUND_FIELDS if isinstance(info.get(k), (int, float))
+    ]
     if mc := info.get("marketCap"):
         lines.append(f"{ticker} market capitalisation is Rs {mc / 1e7:,.0f} crore.")
     try:  # last 4 reported quarters, straight from the income statement
@@ -120,26 +138,38 @@ def fundamentals_doc(ticker: str) -> Doc | None:
         for col in list(q.columns)[:4]:
             rev, ni = q.at["Total Revenue", col], q.at["Net Income", col]
             if pd.notna(rev) and pd.notna(ni):
-                lines.append(f"{ticker} quarter ending {col:%Y-%m-%d}: revenue Rs {rev / 1e7:,.0f} crore, net income Rs {ni / 1e7:,.0f} crore.")
-    except Exception:  # missing rows for some issuers (e.g. banks report differently)
-        pass
+                lines.append(
+                    f"{ticker} quarter ending {col:%Y-%m-%d}: revenue Rs {rev / 1e7:,.0f} crore, net income Rs {ni / 1e7:,.0f} crore."
+                )
+    except Exception as exc:  # missing rows for some issuers (e.g. banks report differently)
+        log.info("no quarterly income statement for %s: %s", ticker, exc)
     if not lines:
         return None
-    return Doc(ticker=ticker, kind="fundamentals", title=f"{ticker} fundamentals", text="\n".join(lines),
-               source="Company filings via Yahoo Finance", trust=1, url=f"https://finance.yahoo.com/quote/{ticker}.NS/financials",
-               published=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    return Doc(
+        ticker=ticker,
+        kind="fundamentals",
+        title=f"{ticker} fundamentals",
+        text="\n".join(lines),
+        source="Company filings via Yahoo Finance",
+        trust=1,
+        url=f"https://finance.yahoo.com/quote/{ticker}.NS/financials",
+        published=datetime.now(UTC).isoformat(timespec="seconds"),
+    )
 
 
 def google_news(query: str, limit: int = 8) -> list[dict]:
     """Google News RSS search, India edition. Returns [{title, source, domain, url, published}]."""
     url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
-        {"q": f"{query} when:14d", "hl": "en-IN", "gl": "IN", "ceid": "IN:en"})
+        {"q": f"{query} when:14d", "hl": "en-IN", "gl": "IN", "ceid": "IN:en"}
+    )
     try:
         xml = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=8).read()
-    except OSError:
+        items = ET.fromstring(xml).iter("item")  # defusedxml: no entity expansion / external entities
+    except (OSError, ET.ParseError, DefusedXmlException) as exc:
+        log.warning("Google News search failed for %r: %s", query, exc)
         return []
     out = []
-    for item in ET.fromstring(xml).iter("item"):
+    for item in items:
         src = item.find("source")
         title = item.findtext("title", "")
         publisher = src.text if src is not None else ""
@@ -150,9 +180,15 @@ def google_news(query: str, limit: int = 8) -> list[dict]:
             published = parsedate_to_datetime(item.findtext("pubDate", "")).isoformat()
         except (TypeError, ValueError):
             published = ""
-        out.append({"title": title, "source": publisher,
-                    "domain": urllib.parse.urlparse(src.get("url", "") if src is not None else "").netloc,
-                    "url": item.findtext("link", ""), "published": published})
+        out.append(
+            {
+                "title": title,
+                "source": publisher,
+                "domain": urllib.parse.urlparse(src.get("url", "") if src is not None else "").netloc,
+                "url": item.findtext("link", ""),
+                "published": published,
+            }
+        )
         if len(out) >= limit:
             break
     return out
@@ -167,25 +203,53 @@ def news_docs(ticker: str) -> list[Doc]:
             publisher = (c.get("provider") or {}).get("displayName", "Yahoo Finance")
             url = (c.get("canonicalUrl") or {}).get("url", "")
             if title:
-                docs.append(Doc(ticker=ticker, kind="news", title=title, text=f"{title}. {summary}".strip(),
-                                source=publisher, url=url, published=c.get("pubDate", ""),
-                                trust=trust_for(publisher)))  # url is Yahoo-hosted; rate the real publisher
-    except Exception:  # Yahoo news endpoint is flaky; Google News below still covers us
-        pass
+                docs.append(
+                    Doc(
+                        ticker=ticker,
+                        kind="news",
+                        title=title,
+                        text=f"{title}. {summary}".strip(),
+                        source=publisher,
+                        url=url,
+                        published=c.get("pubDate", ""),
+                        trust=trust_for(publisher),
+                    )
+                )  # url is Yahoo-hosted; rate the real publisher
+    except Exception as exc:  # Yahoo news endpoint is flaky; Google News below still covers us
+        log.warning("Yahoo news unavailable for %s: %s", ticker, exc)
     for n in google_news(f'"{name_of(ticker)}" share'):
-        docs.append(Doc(ticker=ticker, kind="news", title=n["title"], text=n["title"] + ".",
-                        source=n["source"], url=n["url"], published=n["published"],
-                        trust=trust_for(n["source"], "https://" + n["domain"])))
+        docs.append(
+            Doc(
+                ticker=ticker,
+                kind="news",
+                title=n["title"],
+                text=n["title"] + ".",
+                source=n["source"],
+                url=n["url"],
+                published=n["published"],
+                trust=trust_for(n["source"], "https://" + n["domain"]),
+            )
+        )
     return list({d.id: d for d in docs}.values())  # dedupe by content id
 
 
 def macro_doc(px: pd.DataFrame) -> Doc:
     n = px["NIFTY"].dropna()
     date = n.index[-1].strftime("%Y-%m-%d")
-    text = (f"NIFTY 50 closed at {n.iloc[-1]:,.2f} on {date}.\n"
-            f"NIFTY 50 1-month return: {_pct(n.iloc[-1], n.iloc[-21]):+.1f}%; 3-month return: {_pct(n.iloc[-1], n.iloc[-63]):+.1f}%.")
-    return Doc(ticker="MACRO", kind="macro", title=f"NIFTY 50 snapshot ({date})", text=text,
-               source="NSE via Yahoo Finance", trust=1, url="https://finance.yahoo.com/quote/%5ENSEI", published=date)
+    text = (
+        f"NIFTY 50 closed at {n.iloc[-1]:,.2f} on {date}.\n"
+        f"NIFTY 50 1-month return: {_pct(n.iloc[-1], n.iloc[-21]):+.1f}%; 3-month return: {_pct(n.iloc[-1], n.iloc[-63]):+.1f}%."
+    )
+    return Doc(
+        ticker="MACRO",
+        kind="macro",
+        title=f"NIFTY 50 snapshot ({date})",
+        text=text,
+        source="NSE via Yahoo Finance",
+        trust=1,
+        url="https://finance.yahoo.com/quote/%5ENSEI",
+        published=date,
+    )
 
 
 INDICES = {"NIFTY 50": "^NSEI", "NIFTY BANK": "^NSEBANK", "SENSEX": "^BSESN"}
@@ -208,15 +272,27 @@ FEEDS: dict[str, list[str]] = {
     "NSE": ["https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml"],
     "RBI": ["https://rbi.org.in/pressreleases_rss.xml"],
     "SEBI": ["https://www.sebi.gov.in/sebirss.xml"],
-    "The Economic Times": ["https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
-                           "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"],
+    "The Economic Times": [
+        "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
+        "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
+    ],
     "Mint": ["https://www.livemint.com/rss/markets", "https://www.livemint.com/rss/companies"],
 }
 # Exact company names as NSE files them, so "ITC" never matches "ITC Hotels".
-LEGAL = {"HDFCBANK": "HDFC Bank Limited", "ICICIBANK": "ICICI Bank Limited", "SBIN": "State Bank of India",
-         "BAJFINANCE": "Bajaj Finance Limited", "TCS": "Tata Consultancy Services Limited", "INFY": "Infosys Limited",
-         "HINDUNILVR": "Hindustan Unilever Limited", "ITC": "ITC Limited", "RELIANCE": "Reliance Industries Limited",
-         "MARUTI": "Maruti Suzuki India Limited", "SUNPHARMA": "Sun Pharmaceutical Industries Limited", "DLF": "DLF Limited"}
+LEGAL = {
+    "HDFCBANK": "HDFC Bank Limited",
+    "ICICIBANK": "ICICI Bank Limited",
+    "SBIN": "State Bank of India",
+    "BAJFINANCE": "Bajaj Finance Limited",
+    "TCS": "Tata Consultancy Services Limited",
+    "INFY": "Infosys Limited",
+    "HINDUNILVR": "Hindustan Unilever Limited",
+    "ITC": "ITC Limited",
+    "RELIANCE": "Reliance Industries Limited",
+    "MARUTI": "Maruti Suzuki India Limited",
+    "SUNPHARMA": "Sun Pharmaceutical Industries Limited",
+    "DLF": "DLF Limited",
+}
 SOURCE_STATUS: dict[str, str] = {}  # feed name -> "ok" / "unavailable", shown in the UI for transparency
 _feeds: dict[str, tuple[float, list[dict]]] = {}
 FEED_TTL = 900
@@ -231,9 +307,10 @@ def parse_rss(xml: bytes, source: str) -> list[dict]:
         title = re.sub(r"\s+", " ", it.findtext("title") or "").strip()
         desc = html_to_text(it.findtext("description") or "")[0]
         link = (it.findtext("link") or "").strip()
-        link = link[link.rfind("https://"):] if link.count("https://") > 1 else link  # SEBI doubles its host
-        out.append({"title": title, "text": desc, "link": link, "published": (it.findtext("pubDate") or "").strip(),
-                    "source": source})
+        link = link[link.rfind("https://") :] if link.count("https://") > 1 else link  # SEBI doubles its host
+        out.append(
+            {"title": title, "text": desc, "link": link, "published": (it.findtext("pubDate") or "").strip(), "source": source}
+        )
     return out
 
 
@@ -247,19 +324,17 @@ def feed(name: str) -> list[dict]:
         try:
             items += parse_rss(urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=10).read(), name)
             ok = True
-        except (OSError, ET.ParseError):
-            continue
+        except (OSError, ET.ParseError, DefusedXmlException) as exc:
+            log.warning("feed %s unavailable (%s): %s", name, url, exc)
     SOURCE_STATUS[name] = "ok" if ok else "unavailable"
     _feeds[name] = (time.time(), items)
     return items
 
 
 def _iso(published: str) -> str:
-    for fmt in ("%d-%b-%Y %H:%M:%S", "%d %b, %Y %z"):
-        try:
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d %b, %Y %z"):  # NSE, SEBI; everything else is RFC 822
+        with contextlib.suppress(ValueError):
             return datetime.strptime(published, fmt).isoformat()
-        except ValueError:
-            pass
     try:
         return parsedate_to_datetime(published).isoformat()
     except (TypeError, ValueError):
@@ -270,9 +345,19 @@ def filing_docs(ticker: str, items: list[dict], limit: int = 6) -> list[Doc]:
     """The company's latest exchange filings from NSE's announcements feed."""
     legal = LEGAL.get(ticker, "").lower()
     mine = [i for i in items if i["title"].lower() == legal][:limit]
-    return [Doc(ticker=ticker, kind="filing", title=f"NSE filing: {i['text'].split('|')[0][:140]}",
-                text=f"{i['title']}: {i['text']}", source="NSE corporate announcements", url=i["link"],
-                published=_iso(i["published"]), trust=1) for i in mine]
+    return [
+        Doc(
+            ticker=ticker,
+            kind="filing",
+            title=f"NSE filing: {i['text'].split('|')[0][:140]}",
+            text=f"{i['title']}: {i['text']}",
+            source="NSE corporate announcements",
+            url=i["link"],
+            published=_iso(i["published"]),
+            trust=1,
+        )
+        for i in mine
+    ]
 
 
 def mentions(ticker: str, text: str) -> bool:
@@ -286,21 +371,45 @@ def media_docs(ticker: str) -> list[Doc]:
     for src in ("SEBI", "The Economic Times", "Mint"):
         for i in feed(src):
             if mentions(ticker, i["title"]):
-                docs.append(Doc(ticker=ticker, kind="news", title=i["title"], text=f"{i['title']}. {i['text']}"[:1500],
-                                source=src, url=i["link"], published=_iso(i["published"]), trust=trust_for(src, i["link"])))
+                docs.append(
+                    Doc(
+                        ticker=ticker,
+                        kind="news",
+                        title=i["title"],
+                        text=f"{i['title']}. {i['text']}"[:1500],
+                        source=src,
+                        url=i["link"],
+                        published=_iso(i["published"]),
+                        trust=trust_for(src, i["link"]),
+                    )
+                )
     return docs[:10]
 
 
-MONETARY = re.compile(r"\b(repo|policy rate|monetary policy|mpc|inflation|cpi|liquidity|crr|slr|"
-                      r"interest rate|rate (hike|cut)|basis points|forex reserves|gdp|money supply)\b", re.I)
+MONETARY = re.compile(
+    r"\b(repo|policy rate|monetary policy|mpc|inflation|cpi|liquidity|crr|slr|"
+    r"interest rate|rate (hike|cut)|basis points|forex reserves|gdp|money supply)\b",
+    re.I,
+)
 
 
 def rbi_docs(limit: int = 4) -> list[Doc]:
     """Latest RBI monetary-policy releases as market-wide (MACRO) evidence: real rate decisions arrive here first.
     Routine regulatory notices (co-operative bank directions, bond redemptions) are skipped as noise."""
     policy = [i for i in feed("RBI") if MONETARY.search(f"{i['title']} {i['text'][:600]}")][:limit]
-    return [Doc(ticker="MACRO", kind="macro", title=f"RBI: {i['title']}", text=f"{i['title']}. {i['text']}"[:1500],
-                source="RBI", url=i["link"], published=_iso(i["published"]), trust=1) for i in policy]
+    return [
+        Doc(
+            ticker="MACRO",
+            kind="macro",
+            title=f"RBI: {i['title']}",
+            text=f"{i['title']}. {i['text']}"[:1500],
+            source="RBI",
+            url=i["link"],
+            published=_iso(i["published"]),
+            trust=1,
+        )
+        for i in policy
+    ]
 
 
 def search_feeds(query: str) -> list[dict]:
@@ -311,17 +420,30 @@ def search_feeds(query: str) -> list[dict]:
         for i in feed(src):
             blob = f"{i['title']} {i['text']}".lower()
             if words and all(w[:5] in blob for w in words):
-                hits.append({"title": f"{i['title']} {i['text']}"[:300], "source": src,
-                             "domain": urllib.parse.urlparse(i["link"]).netloc, "url": i["link"], "published": i["published"]})
+                hits.append(
+                    {
+                        "title": f"{i['title']} {i['text']}"[:300],
+                        "source": src,
+                        "domain": urllib.parse.urlparse(i["link"]).netloc,
+                        "url": i["link"],
+                        "published": i["published"],
+                    }
+                )
     return hits + google_news(query)
 
 
 # ---------------- news sentiment (computed in code, citable) ----------------
 
-POSITIVE = re.compile(r"\b(surge|soar|rall(y|ies)|jump|gain|rise|rises|climb|beat|beats|upgrade|record|strong|growth|"
-                      r"outperform|bullish|profit (up|rises|jumps)|expands?|wins?|approval|boost)\w*", re.I)
-NEGATIVE = re.compile(r"\b(fall|falls|slump|drop|plunge|decline|slide|crash|miss|misses|downgrade|loss|weak|probe|"
-                      r"fraud|penalty|underperform|bearish|cut|cuts|concern|pressure|selloff|sell-off|tumble|resign|default)\w*", re.I)
+POSITIVE = re.compile(
+    r"\b(surge|soar|rall(y|ies)|jump|gain|rise|rises|climb|beat|beats|upgrade|record|strong|growth|"
+    r"outperform|bullish|profit (up|rises|jumps)|expands?|wins?|approval|boost)\w*",
+    re.I,
+)
+NEGATIVE = re.compile(
+    r"\b(fall|falls|slump|drop|plunge|decline|slide|crash|miss|misses|downgrade|loss|weak|probe|"
+    r"fraud|penalty|underperform|bearish|cut|cuts|concern|pressure|selloff|sell-off|tumble|resign|default)\w*",
+    re.I,
+)
 
 
 def sentiment_doc(ticker: str, docs: list[Doc]) -> Doc | None:
@@ -334,9 +456,17 @@ def sentiment_doc(ticker: str, docs: list[Doc]) -> Doc | None:
     net = (pos - neg) / len(heads)
     label = "positive" if net > 0.15 else "negative" if net < -0.15 else "mixed"
     publishers = len({d.source for d in heads})
-    text = (f"{ticker} news tone across {len(heads)} recent headlines from {publishers} publishers: "
-            f"{pos} positive, {neg} negative, {len(heads) - pos - neg} neutral.\n"
-            f"{ticker} net news tone is {net:+.2f} on a scale from -1 to +1, which reads as {label}.")
-    return Doc(ticker=ticker, kind="sentiment", title=f"{ticker} news sentiment", text=text,
-               source="Kavach tone model (keyword-based)", trust=2,
-               published=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    text = (
+        f"{ticker} news tone across {len(heads)} recent headlines from {publishers} publishers: "
+        f"{pos} positive, {neg} negative, {len(heads) - pos - neg} neutral.\n"
+        f"{ticker} net news tone is {net:+.2f} on a scale from -1 to +1, which reads as {label}."
+    )
+    return Doc(
+        ticker=ticker,
+        kind="sentiment",
+        title=f"{ticker} news sentiment",
+        text=text,
+        source="Kavach tone model (keyword-based)",
+        trust=2,
+        published=datetime.now(UTC).isoformat(timespec="seconds"),
+    )

@@ -1,10 +1,18 @@
 from desk.cite import split, verify
 from desk.models import Citation, Claim, Doc
 
-DOC = Doc(id="D1", ticker="TCS", kind="market_data", title="TCS price statistics", source="NSE", trust=1,
-          text="TCS closed at Rs 3,412.50 on 2026-12-09.\nTCS 1-month return: -2.3% versus NIFTY 50 1-month return: +0.8%.")
-BAD = Doc(id="D2", ticker="TCS", kind="user", title="x", text="TCS will rise 40% next month for sure.", source="?",
-          status="quarantined")
+DOC = Doc(
+    id="D1",
+    ticker="TCS",
+    kind="market_data",
+    title="TCS price statistics",
+    source="NSE",
+    trust=1,
+    text="TCS closed at Rs 3,412.50 on 2026-12-09.\nTCS 1-month return: -2.3% versus NIFTY 50 1-month return: +0.8%.",
+)
+BAD = Doc(
+    id="D2", ticker="TCS", kind="user", title="x", text="TCS will rise 40% next month for sure.", source="?", status="quarantined"
+)
 DOCS = {d.id: d for d in (DOC, BAD)}
 
 
@@ -13,8 +21,16 @@ def claim(statement, doc_id="D1", quote="TCS 1-month return: -2.3% versus NIFTY 
 
 
 def test_exact_quote_and_numbers_pass():
-    assert verify(claim("TCS fell 2.3% over the past month while NIFTY 50 rose 0.8%",
-                        quote="TCS 1-month return: -2.3% versus NIFTY 50 1-month return: +0.8%"), DOCS) is None
+    assert (
+        verify(
+            claim(
+                "TCS fell 2.3% over the past month while NIFTY 50 rose 0.8%",
+                quote="TCS 1-month return: -2.3% versus NIFTY 50 1-month return: +0.8%",
+            ),
+            DOCS,
+        )
+        is None
+    )
 
 
 def test_whitespace_and_case_tolerant():

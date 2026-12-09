@@ -8,6 +8,7 @@ A per-day call cap (MAX_LLM_CALLS_PER_DAY, default 300) stops a public link from
 Model ids are discovered from the API at startup (newest stable wins), so nothing breaks when
 Google ships a new version. GEMINI_MODEL / GEMINI_JUDGE_MODEL override discovery.
 """
+
 from __future__ import annotations
 
 import os
@@ -50,18 +51,24 @@ class Gemini:
 
     def _discover(self) -> dict[str, str]:
         try:
-            names = [m.name.removeprefix("models/") for m in self.client.models.list()
-                     if "generateContent" in (m.supported_actions or [])]
+            names = [
+                m.name.removeprefix("models/")
+                for m in self.client.models.list()
+                if "generateContent" in (m.supported_actions or [])
+            ]
         except Exception:  # listing is a convenience; fall back to known-good ids
             names = []
-        return {"fast": os.getenv("GEMINI_MODEL") or newest(names, "flash") or FALLBACK["fast"],
-                "smart": os.getenv("GEMINI_JUDGE_MODEL") or newest(names, "pro") or FALLBACK["smart"]}
+        return {
+            "fast": os.getenv("GEMINI_MODEL") or newest(names, "flash") or FALLBACK["fast"],
+            "smart": os.getenv("GEMINI_JUDGE_MODEL") or newest(names, "pro") or FALLBACK["smart"],
+        }
 
     def json(self, system: str, prompt: str, schema: type[T], tier: Tier = "fast") -> T:
         from google.genai import errors, types
 
-        cfg = types.GenerateContentConfig(system_instruction=system, response_mime_type="application/json",
-                                          response_schema=schema, temperature=0.2)
+        cfg = types.GenerateContentConfig(
+            system_instruction=system, response_mime_type="application/json", response_schema=schema, temperature=0.2
+        )
         model = self.models[tier]
         with self._lock:
             if self._day != date.today():
@@ -83,7 +90,7 @@ class Gemini:
                 if e.code == 429 and tier == "smart" and attempt >= 1:
                     model = self.models["fast"]
                 if e.code in (429, 500, 502, 503, 504) and attempt < 4:
-                    time.sleep(3 * 2 ** attempt)
+                    time.sleep(3 * 2**attempt)
                     continue
                 raise
         with self._lock:
