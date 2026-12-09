@@ -346,10 +346,19 @@ function feedItem(d) {
     d.status === "quarantined" ? h("button", { class: "btn quiet", onclick: () => openSource(d, "") }, "Inspect the raw text") : null);
 }
 
+// Always-on sources plus the RSS feeds whose live status the server reports
+const ALWAYS = ["Yahoo Finance", "Google News"];
+function renderSources() {
+  const s = state.data.sources || {};
+  $("#sources").replaceChildren(...ALWAYS.map((n) => h("li", { class: "src-ok" }, n)),
+    ...Object.entries(s).map(([n, st]) => h("li", { class: st === "ok" ? "src-ok" : "src-down", title: st === "ok" ? "Live" : "Unavailable from this server right now" }, n)));
+}
+
 function renderFeed() {
+  renderSources();
   const items = [...state.data.feed].reverse(); // newest user items first
   const rank = { quarantined: 0, unverified: 1, ok: 2 };
-  items.sort((a, b) => (a.kind === "user" ? 0 : 1) - (b.kind === "user" ? 0 : 1) || rank[a.status] - rank[b.status]);
+  items.sort((a, b) => (a.kind === "user" ? 0 : 1) - (b.kind === "user" ? 0 : 1) || rank[a.status] - rank[b.status] || a.trust - b.trust);
   $("#feed").replaceChildren(...items.map(feedItem));
 }
 

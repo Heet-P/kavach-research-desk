@@ -121,7 +121,7 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 pip install -r requirements.txt
 cp .env.example .env              # add your free key: https://aistudio.google.com/apikey
 uvicorn server:app --port 8080     # open http://localhost:8080
-python -m pytest -q                # 46 tests, no network or key needed
+python -m pytest -q                # 53 tests, no network or key needed
 ```
 Or use Docker: `docker build -t kavach . && docker run -p 8080:8080 -e GEMINI_API_KEY=... kavach`.
 Without a key, the firewall, drill, live data and portfolio (on base rates) all still work. API docs are at `/api/docs`.
@@ -130,11 +130,20 @@ Without a key, the firewall, drill, live data and portfolio (on base rates) all 
 `tests/` covers all three Market Shock scenarios, hidden HTML and zero-width injection, coordinated hype, independent corroboration, URL-over-name trust, fabricated quotes and hallucinated numbers, the rule that hallucinations never reach later rounds, the rule that the Judge can't move the probability without verified evidence, every portfolio limit including forced de-risking, and the promissory-language filter. The LLM is mocked, so tests are deterministic.
 
 ## Data sources
-| Source | Used for | Terms |
-|---|---|---|
-| **Yahoo Finance via [yfinance](https://github.com/ranaroussi/yfinance)** | NSE daily prices (`.NS`), NIFTY 50 (`^NSEI`), fundamentals, quarterly income statements, company news | Free, personal/research use |
-| **Google News RSS (India edition)** | Company headlines with publisher attribution; live corroboration search for allegations | Free RSS feed |
-| **Judge/user-submitted items** | Live feed additions (text, URL, file) | Shown with source and trust tier |
+All free and public. Every source is shown live in the app, with a green or red health dot under **Live feed**.
+
+| Source | Used for | Trust tier | Terms |
+|---|---|---|---|
+| **Yahoo Finance via [yfinance](https://github.com/ranaroussi/yfinance)** | NSE daily OHLC prices (`.NS`), NIFTY 50 / NIFTY BANK / SENSEX, fundamentals, quarterly results, company news | 1 (prices), by publisher (news) | Free, personal/research use |
+| **[NSE corporate announcements RSS](https://www.nseindia.com/static/rss-feed)** (official) | **Exchange filings**: results, board meetings, disclosures, with links to the filed PDFs | 1 | Public feed published by NSE for subscribers |
+| **[RBI press releases RSS](https://rbi.org.in/pressreleases_rss.xml)** (official) | Monetary policy and rate decisions as market-wide evidence | 1 | Public feed |
+| **[SEBI RSS](https://www.sebi.gov.in/rss.html)** (official) | Orders, circulars and press releases. Also used by the firewall: one official record is enough to corroborate an allegation. | 1 | Public feed |
+| **The Economic Times markets RSS**, **Mint markets and companies RSS** | Established-media headlines, corroboration search, sentiment input | 2 | Public RSS feeds |
+| **Google News RSS (India edition)** | Company headlines with publisher attribution; live corroboration search | by publisher | Public RSS feed |
+| **News sentiment** (computed by Kavach) | Keyword tone of headlines that passed the firewall, written as a citable document | 2 | Own computation |
+| **Judge/user-submitted items** | Live feed additions (text, URL, file) | by source and URL | Shown with source and trust tier |
+
+**Evaluated and not used:** the NSE and BSE internal JSON APIs (both block automated clients; we use NSE's official RSS instead), GDELT (rate-limited), Reddit (blocked without logging in), Moneycontrol RSS (stale since 2024), Business Standard RSS (403), and broker APIs (Angel One, Fyers, Dhan, Breeze), which need a trading account and give tick data a 4-week horizon doesn't use.
 
 Every claim in the app links to the exact document, publisher, trust tier, date and passage it came from.
 

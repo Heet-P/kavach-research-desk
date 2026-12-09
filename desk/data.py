@@ -10,6 +10,8 @@ to a deterministic computation over exchange data.
 """
 from __future__ import annotations
 
+import re
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -198,3 +200,143 @@ def index_closes() -> pd.DataFrame:
 def ohlc(ticker: str, period: str = "2y") -> pd.DataFrame:
     """Daily open/high/low/close/volume for one NSE stock (for the chart)."""
     return yf.Ticker(f"{ticker}.NS").history(period=period, auto_adjust=True)[["Open", "High", "Low", "Close", "Volume"]].dropna()
+
+
+# ---------------- official & media RSS feeds (free, public, published for feed readers) ----------------
+
+FEEDS: dict[str, list[str]] = {
+    "NSE": ["https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml"],
+    "RBI": ["https://rbi.org.in/pressreleases_rss.xml"],
+    "SEBI": ["https://www.sebi.gov.in/sebirss.xml"],
+    "The Economic Times": ["https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
+                           "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"],
+    "Mint": ["https://www.livemint.com/rss/markets", "https://www.livemint.com/rss/companies"],
+}
+# Exact company names as NSE files them, so "ITC" never matches "ITC Hotels".
+LEGAL = {"HDFCBANK": "HDFC Bank Limited", "ICICIBANK": "ICICI Bank Limited", "SBIN": "State Bank of India",
+         "BAJFINANCE": "Bajaj Finance Limited", "TCS": "Tata Consultancy Services Limited", "INFY": "Infosys Limited",
+         "HINDUNILVR": "Hindustan Unilever Limited", "ITC": "ITC Limited", "RELIANCE": "Reliance Industries Limited",
+         "MARUTI": "Maruti Suzuki India Limited", "SUNPHARMA": "Sun Pharmaceutical Industries Limited", "DLF": "DLF Limited"}
+SOURCE_STATUS: dict[str, str] = {}  # feed name -> "ok" / "unavailable", shown in the UI for transparency
+_feeds: dict[str, tuple[float, list[dict]]] = {}
+FEED_TTL = 900
+
+
+def parse_rss(xml: bytes, source: str) -> list[dict]:
+    """RSS 2.0 -> [{title, text, link, published, source}]. HTML in descriptions is reduced to visible text."""
+    from .guard import html_to_text
+
+    out = []
+    for it in ET.fromstring(xml).iter("item"):
+        title = re.sub(r"\s+", " ", it.findtext("title") or "").strip()
+        desc = html_to_text(it.findtext("description") or "")[0]
+        link = (it.findtext("link") or "").strip()
+        link = link[link.rfind("https://"):] if link.count("https://") > 1 else link  # SEBI doubles its host
+        out.append({"title": title, "text": desc, "link": link, "published": (it.findtext("pubDate") or "").strip(),
+                    "source": source})
+    return out
+
+
+def feed(name: str) -> list[dict]:
+    """All items from one named feed, cached for 15 minutes. Never raises: a dead feed yields []."""
+    hit = _feeds.get(name)
+    if hit and time.time() - hit[0] < FEED_TTL:
+        return hit[1]
+    items, ok = [], False
+    for url in FEEDS[name]:
+        try:
+            items += parse_rss(urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=10).read(), name)
+            ok = True
+        except (OSError, ET.ParseError):
+            continue
+    SOURCE_STATUS[name] = "ok" if ok else "unavailable"
+    _feeds[name] = (time.time(), items)
+    return items
+
+
+def _iso(published: str) -> str:
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d %b, %Y %z"):
+        try:
+            return datetime.strptime(published, fmt).isoformat()
+        except ValueError:
+            pass
+    try:
+        return parsedate_to_datetime(published).isoformat()
+    except (TypeError, ValueError):
+        return published
+
+
+def filing_docs(ticker: str, items: list[dict], limit: int = 6) -> list[Doc]:
+    """The company's latest exchange filings from NSE's announcements feed."""
+    legal = LEGAL.get(ticker, "").lower()
+    mine = [i for i in items if i["title"].lower() == legal][:limit]
+    return [Doc(ticker=ticker, kind="filing", title=f"NSE filing: {i['text'].split('|')[0][:140]}",
+                text=f"{i['title']}: {i['text']}", source="NSE corporate announcements", url=i["link"],
+                published=_iso(i["published"]), trust=1) for i in mine]
+
+
+def mentions(ticker: str, text: str) -> bool:
+    name = name_of(ticker)
+    return bool(re.search(rf"\b({re.escape(name)}|{re.escape(ticker)})\b", text, re.I))
+
+
+def media_docs(ticker: str) -> list[Doc]:
+    """Headlines naming this company from SEBI and established media feeds."""
+    docs = []
+    for src in ("SEBI", "The Economic Times", "Mint"):
+        for i in feed(src):
+            if mentions(ticker, i["title"]):
+                docs.append(Doc(ticker=ticker, kind="news", title=i["title"], text=f"{i['title']}. {i['text']}"[:1500],
+                                source=src, url=i["link"], published=_iso(i["published"]), trust=trust_for(src, i["link"])))
+    return docs[:10]
+
+
+MONETARY = re.compile(r"\b(repo|policy rate|monetary policy|mpc|inflation|cpi|liquidity|crr|slr|"
+                      r"interest rate|rate (hike|cut)|basis points|forex reserves|gdp|money supply)\b", re.I)
+
+
+def rbi_docs(limit: int = 4) -> list[Doc]:
+    """Latest RBI monetary-policy releases as market-wide (MACRO) evidence: real rate decisions arrive here first.
+    Routine regulatory notices (co-operative bank directions, bond redemptions) are skipped as noise."""
+    policy = [i for i in feed("RBI") if MONETARY.search(f"{i['title']} {i['text'][:600]}")][:limit]
+    return [Doc(ticker="MACRO", kind="macro", title=f"RBI: {i['title']}", text=f"{i['title']}. {i['text']}"[:1500],
+                source="RBI", url=i["link"], published=_iso(i["published"]), trust=1) for i in policy]
+
+
+def search_feeds(query: str) -> list[dict]:
+    """Search official + media feeds (plus Google News) for corroboration. Same shape as google_news()."""
+    words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2]
+    hits = []
+    for src in ("SEBI", "NSE", "The Economic Times", "Mint"):
+        for i in feed(src):
+            blob = f"{i['title']} {i['text']}".lower()
+            if words and all(w[:5] in blob for w in words):
+                hits.append({"title": f"{i['title']} {i['text']}"[:300], "source": src,
+                             "domain": urllib.parse.urlparse(i["link"]).netloc, "url": i["link"], "published": i["published"]})
+    return hits + google_news(query)
+
+
+# ---------------- news sentiment (computed in code, citable) ----------------
+
+POSITIVE = re.compile(r"\b(surge|soar|rall(y|ies)|jump|gain|rise|rises|climb|beat|beats|upgrade|record|strong|growth|"
+                      r"outperform|bullish|profit (up|rises|jumps)|expands?|wins?|approval|boost)\w*", re.I)
+NEGATIVE = re.compile(r"\b(fall|falls|slump|drop|plunge|decline|slide|crash|miss|misses|downgrade|loss|weak|probe|"
+                      r"fraud|penalty|underperform|bearish|cut|cuts|concern|pressure|selloff|sell-off|tumble|resign|default)\w*", re.I)
+
+
+def sentiment_doc(ticker: str, docs: list[Doc]) -> Doc | None:
+    """Tone of this stock's usable headlines: +1 per positive-leaning, -1 per negative-leaning, averaged."""
+    heads = [d for d in docs if d.kind in ("news", "filing") and d.status == "ok" and d.ticker == ticker]
+    if not heads:
+        return None
+    pos = sum(1 for d in heads if len(POSITIVE.findall(d.title)) > len(NEGATIVE.findall(d.title)))
+    neg = sum(1 for d in heads if len(NEGATIVE.findall(d.title)) > len(POSITIVE.findall(d.title)))
+    net = (pos - neg) / len(heads)
+    label = "positive" if net > 0.15 else "negative" if net < -0.15 else "mixed"
+    publishers = len({d.source for d in heads})
+    text = (f"{ticker} news tone across {len(heads)} recent headlines from {publishers} publishers: "
+            f"{pos} positive, {neg} negative, {len(heads) - pos - neg} neutral.\n"
+            f"{ticker} net news tone is {net:+.2f} on a scale from -1 to +1, which reads as {label}.")
+    return Doc(ticker=ticker, kind="sentiment", title=f"{ticker} news sentiment", text=text,
+               source="Kavach tone model (keyword-based)", trust=2,
+               published=datetime.now(timezone.utc).isoformat(timespec="seconds"))

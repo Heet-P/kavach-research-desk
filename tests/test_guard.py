@@ -106,3 +106,8 @@ def test_trust_tiers():
     assert trust_for("", "https://www.rbi.org.in/x") == 1
     assert trust_for("Mint") == 2
     assert trust_for("Reuters", "https://evil.example.com/reuters") == 3  # URL beats claimed name
+
+
+def test_one_publishers_templated_recaps_are_not_coordination():
+    recaps = [user(f"SBIN share price today: SBIN falls 2.0{i}% in trade", source="Univest", ticker="SBIN") for i in range(3)]
+    assert evaluate(recaps[0], recaps).status == "ok"

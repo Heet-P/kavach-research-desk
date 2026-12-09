@@ -328,3 +328,10 @@ mark { background: var(--mark); color: inherit; padding: 0 2px; border-radius: 2
   .marketbar { flex-direction: column; align-items: flex-start; padding: 8px 16px; gap: 4px; }
   .marketbar .disclaimer { margin-left: 0; text-align: left; }
 }
+
+/* live source health under the feed heading */
+.sources { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 14px; color: var(--muted); }
+.sources li::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: 1px; }
+.sources .src-ok::before { background: var(--up); }
+.sources .src-down::before { background: var(--down); }
+.sources .src-down { text-decoration: line-through; }

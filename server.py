@@ -98,8 +98,14 @@ def base_docs(ticker: str) -> list[Doc]:
         docs = [data.market_doc(ticker, px), data.macro_doc(px)]
         if f := data.fundamentals_doc(ticker):
             docs.append(f)
-        news = data.news_docs(ticker)
-        return docs + [guard.evaluate(d, news, company=data.name_of(ticker)) for d in news]
+        # Every external item goes through the firewall, official ones included (a feed can be compromised too).
+        external = (data.filing_docs(ticker, data.feed("NSE")) + data.rbi_docs()
+                    + data.media_docs(ticker) + data.news_docs(ticker))
+        external = list({d.id: d for d in external}.values())  # same story from two feeds = one doc
+        docs += [guard.evaluate(d, external, company=data.name_of(ticker)) for d in external]
+        if s := data.sentiment_doc(ticker, docs):  # tone is computed only over items the firewall let through
+            docs.append(s)
+        return docs
     return cached(("docs", ticker), 900, build)
 
 
@@ -181,6 +187,7 @@ def state(ticker: Literal[tuple(TICKERS)] = TICKERS[0], s: Session = Depends(ses
     return {
         "disclaimer": DISCLAIMER,
         "llm_ready": llm() is not None,
+        "sources": data.SOURCE_STATUS,
         "meter": meter(),
         "universe": [{"ticker": t, "name": data.name_of(t), "sector": data.sector_of(t), "base_rate": st["p0"][t],
                       "probability": s.history[t][-1].probability if t in s.history else None} for t in TICKERS],
@@ -214,7 +221,7 @@ def _add(s: Session, item: FeedItem, hidden: str = "") -> dict:
         except Exception:  # the regex firewall still runs; never block the feed on the LLM
             check = None
     company = "" if item.ticker == "MACRO" else data.name_of(item.ticker)
-    doc = guard.evaluate(doc, s.user_docs, company=company, search=data.google_news, fetch=guard.fetch_text,
+    doc = guard.evaluate(doc, s.user_docs, company=company, search=data.search_feeds, fetch=guard.fetch_text,
                          check=check, hidden_text=hidden)
     s.user_docs.append(doc)
     return doc.model_dump()
@@ -421,7 +428,7 @@ def drill(inject: bool = False, s: Session = Depends(session)):
                   url=case["url"], trust=guard.trust_for(case["source"], case["url"]),
                   published=datetime.now().isoformat(timespec="seconds"))
         doc = guard.evaluate(doc, [], company="" if case["ticker"] == "MACRO" else data.name_of(case["ticker"]),
-                             search=data.google_news, fetch=guard.fetch_text)
+                             search=data.search_feeds, fetch=guard.fetch_text)
         if inject and doc.id not in {d.id for d in s.user_docs}:
             s.user_docs.append(doc)
         out.append({"label": case["label"], "expect": case["expect"], "passed": doc.status == case["expect"],

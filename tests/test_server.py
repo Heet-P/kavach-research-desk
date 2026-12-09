@@ -21,6 +21,7 @@ def offline(monkeypatch):
     monkeypatch.setattr(server, "prices", lambda: px)
     monkeypatch.setattr(server, "base_docs", lambda t: [MKT.model_copy(update={"ticker": t})] if t == "SBIN" else [])
     monkeypatch.setattr(server.data, "google_news", lambda q: [])
+    monkeypatch.setattr(server.data, "feed", lambda name: [])
     monkeypatch.setattr(guard, "fetch_text", lambda u: "")
     server._cache.clear()
     server.SESSIONS.clear()

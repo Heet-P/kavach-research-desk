@@ -29,12 +29,12 @@ from .models import Doc, GuardCheck
 
 # ---------- source trust ----------
 
-OFFICIAL = {"nseindia.com", "bseindia.com", "rbi.org.in", "sebi.gov.in", "pib.gov.in",
+OFFICIAL = {"nseindia.com", "nseindia.in", "bseindia.com", "rbi.org.in", "sebi.gov.in", "pib.gov.in",
             "mospi.gov.in", "indiabudget.gov.in", "mca.gov.in"}
 OFFICIAL_NAMES = {"rbi", "reserve bank of india", "sebi", "nse", "bse", "national stock exchange",
                   "bombay stock exchange", "ministry of finance", "pib", "press information bureau",
                   "nse via yahoo finance", "company filings via yahoo finance"}
-REPUTABLE = {"economictimes.indiatimes.com", "livemint.com", "business-standard.com", "moneycontrol.com",
+REPUTABLE = {"economictimes.indiatimes.com", "economictimes.com", "livemint.com", "business-standard.com", "moneycontrol.com",
              "reuters.com", "bloomberg.com", "thehindubusinessline.com", "financialexpress.com", "cnbctv18.com",
              "ndtvprofit.com", "businesstoday.in", "thehindu.com", "hindustantimes.com", "indianexpress.com",
              "ft.com", "wsj.com", "zeebiz.com", "bqprime.com", "fortuneindia.com", "outlookbusiness.com"}
@@ -169,11 +169,12 @@ def jaccard(a: str, b: str) -> float:
 
 
 def coordinated(doc: Doc, feed: list[Doc]) -> bool:
-    """3+ low-trust items about the same stock saying nearly the same thing = coordinated campaign."""
+    """3+ low-trust accounts posting nearly the same thing about one stock = coordinated campaign.
+    Counts distinct sources: one publisher's templated price recaps are syndication, not coordination."""
     if doc.trust < 3:
         return False
-    twins = [d for d in feed if d.id != doc.id and d.ticker == doc.ticker and d.trust == 3
-             and jaccard(d.text, doc.text) >= 0.5]
+    twins = {d.source for d in feed if d.id != doc.id and d.ticker == doc.ticker and d.trust == 3
+             and d.source != doc.source and jaccard(d.text, doc.text) >= 0.5}
     return len(twins) >= 2
 
 
@@ -293,7 +294,8 @@ def evaluate(doc: Doc, feed: list[Doc], company: str = "",
         hits = corroborations(d, company or d.ticker, search) if search else []
         if official_verified:
             flags.append("allegation confirmed by official source")
-        elif len(hits) >= 2:
+        elif len(hits) >= 2 or any(trust_for(h.get("source", ""), "https://" + h.get("domain", "")) == 1 for h in hits):
+            # two independent reputable reports, or one official record (a SEBI order, an NSE filing)
             flags.append("allegation corroborated by: " + ", ".join(h["source"] for h in hits[:3]))
         else:
             flags.append(f"UNVERIFIED allegation: found {len(hits)} independent reputable report(s) "

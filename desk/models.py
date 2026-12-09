@@ -21,7 +21,7 @@ class Doc(BaseModel):
 
     id: str = ""
     ticker: str  # NSE symbol, or "MACRO" for market-wide items (applies to every stock)
-    kind: Literal["market_data", "fundamentals", "news", "user", "macro"]
+    kind: Literal["market_data", "fundamentals", "filing", "news", "sentiment", "user", "macro"]
     title: str
     text: str
     source: str  # publisher / issuer name as displayed to the user
