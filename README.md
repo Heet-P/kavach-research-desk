@@ -97,8 +97,12 @@ flowchart TD
 | `desk/quant.py` | Base rate, calibration, sizing, limits, stress tests | **no** |
 | `desk/agents.py` | Debate, Judge, Explainer, guardrail filter | yes |
 | `desk/llm.py` | Gemini client: structured output, model discovery, back-off on 429/5xx, automatic Judge fallback, daily call cap, token metering | – |
-| `server.py` | FastAPI: per-session state, SSE debate stream, input validation, CSP and security headers | – |
-| `web/` | Framework-free frontend: no build step, untrusted text only ever set via `textContent` | – |
+| `server.py` | FastAPI app: security middleware (CSP, body cap, headers) and thin routes | – |
+| `api/market.py` | TTL cache over live prices, per-stock evidence build, quotes, charts | no |
+| `api/sessions.py` · `api/ratelimit.py` · `api/schemas.py` | Per-browser state, per-IP rate limits, strict request contracts | no |
+| `api/runner.py` | Shared LLM client, concurrency and spend limits, result reuse, SSE stream | yes |
+| `api/feed.py` · `api/trading.py` · `api/drill.py` | Firewalled feed additions and uploads, risk-checked paper trading, Market Shock drill | optional |
+| `web/js/` | 8 framework-free ES modules (core, desk, terminal, ticket, feed, pages, source, main). No build step. Untrusted text is only ever set as text, never HTML. | – |
 
 **Engineering and cost:**
 - **Model:** **Gemini 3.8 Flash**, Google's most capable Flash model, runs every agent. The Judge has its own model slot (`GEMINI_JUDGE_MODEL`) for a stronger reasoner. If that model is retired or unavailable for the key, the Judge falls back automatically instead of failing the analysis.
@@ -128,14 +132,15 @@ pip install -r requirements-dev.txt   # runtime deps + pytest, ruff
 cp .env.example .env              # add your free key: https://aistudio.google.com/apikey
 uvicorn server:app --port 8080     # open http://localhost:8080
 python -m playwright install chromium   # once, for the browser + accessibility tests
-python -m pytest -q                # 80 tests, offline, no key needed
+python -m pytest -q                # 84 tests, offline, no key needed
+mypy                               # type check
 ruff check . && ruff format --check .   # lint (incl. bandit security rules) + format
 ```
 Or use Docker: `docker build -t kavach . && docker run -p 8080:8080 -e GEMINI_API_KEY=... kavach`.
 Without a key, the firewall, drill, live data and portfolio (on base rates) all still work. API docs are at `/api/docs`.
 
 ## Tests
-**80 tests, 87% line coverage, zero lint findings.** Full measured results are in [TEST_REPORT.md](TEST_REPORT.md). CI ([workflow](.github/workflows/ci.yml)) runs on every push: `ruff` (including bandit security rules), the format check, unit and API tests, and **real-Chromium browser tests with axe-core WCAG 2.1 A/AA audits**. The LLM, market data and feeds are stubbed, so the suite is deterministic and needs no key.
+**84 tests, 89% line coverage, zero lint findings, zero type errors, every function complexity grade A or B.** Full measured results are in [TEST_REPORT.md](TEST_REPORT.md). CI ([workflow](.github/workflows/ci.yml)) runs on every push: `ruff` (including bandit security rules), the format check, `mypy`, a JavaScript syntax check, unit and API tests, and **real-Chromium browser tests with axe-core WCAG 2.1 A/AA audits**. The LLM, market data and feeds are stubbed, so the suite is deterministic and needs no key.
 
 ## Forecast calibration
 `python -m desk.backtest` runs a **walk-forward backtest** on 5 years of NSE data: 420 non-overlapping 4-week forecasts. At each date the model sees only outcomes that had already matured, and a test proves there's no look-ahead. The history-only forecast scores **Brier 0.2505 against 0.2500 for a coin flip**. In other words, a stock's past habit of beating the index tells you almost nothing about the next 4 weeks. Kavach therefore weights history lightly (Beta(40,40) shrinkage). Any confident view has to come from verified evidence, capped at ±0.8 log-odds and clipped to 10–90%. The app shows this number next to every forecast. LLM-adjusted forecasts depend on that day's news, so instead of a backtest they go into a ledger and are scored when they resolve.

@@ -6,7 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import server
-from desk import guard
+from api import market, ratelimit, runner, sessions
+from desk import data, guard
 from desk.models import Doc
 from tests.test_agents import MKT, FakeLLM
 
@@ -18,23 +19,24 @@ def offline(monkeypatch):
     idx = pd.date_range("2024-01-01", periods=500, freq="B")
     rng = np.random.default_rng(0)
     px = pd.DataFrame(
-        100 * np.exp(np.cumsum(rng.normal(0, 0.01, (500, len(server.TICKERS) + 1)), axis=0)),
+        100 * np.exp(np.cumsum(rng.normal(0, 0.01, (500, len(market.TICKERS) + 1)), axis=0)),
         index=idx,
-        columns=server.TICKERS + ["NIFTY"],
+        columns=market.TICKERS + ["NIFTY"],
     )
-    monkeypatch.setattr(server, "prices", lambda: px)
-    monkeypatch.setattr(server, "base_docs", lambda t: [MKT.model_copy(update={"ticker": t})] if t == "SBIN" else [])
-    monkeypatch.setattr(server.data, "google_news", lambda q: [])
-    monkeypatch.setattr(server.data, "feed", lambda name: [])
-    monkeypatch.setattr(server.data, "index_closes", lambda: pd.DataFrame())  # keep tests offline
+    monkeypatch.setattr(market, "prices", lambda: px)
+    monkeypatch.setattr(market, "base_docs", lambda t: [MKT.model_copy(update={"ticker": t})] if t == "SBIN" else [])
+    monkeypatch.setattr(data, "google_news", lambda q: [])
+    monkeypatch.setattr(data, "feed", lambda name: [])
+    monkeypatch.setattr(data, "index_closes", lambda: pd.DataFrame())  # keep tests offline
     monkeypatch.setattr(guard, "fetch_text", lambda u: "")
-    server._cache.clear()
-    server.SESSIONS.clear()
-    server._hits.clear()
-    monkeypatch.setattr(server, "_llm", FakeLLM())
-    monkeypatch.setattr(server, "llm", lambda: server._llm)
-    server._llm.models = {"fast": "fake", "smart": "fake"}
-    server._llm.calls = server._llm.tokens_in = server._llm.tokens_out = 0
+    market._cache.clear()
+    sessions.SESSIONS.clear()
+    ratelimit._hits.clear()
+    runner.REUSE.clear()
+    monkeypatch.setattr(runner, "_llm", FakeLLM())
+    monkeypatch.setattr(runner, "llm", lambda: runner._llm)
+    runner._llm.models = {"fast": "fake", "smart": "fake"}
+    runner._llm.calls = runner._llm.tokens_in = runner._llm.tokens_out = 0
     yield
 
 
@@ -114,11 +116,11 @@ def test_identical_evidence_reuses_analysis_without_new_llm_calls():
         with client.stream("POST", "/api/analyse/SBIN", headers=H) as r:
             return "".join(r.iter_text())
 
-    server.REUSE.clear()
+    runner.REUSE.clear()
     run()
-    calls = len(server._llm.prompts)
+    calls = len(runner._llm.prompts)
     assert '"reused"' in run()
-    assert len(server._llm.prompts) == calls  # second run cost nothing
+    assert len(runner._llm.prompts) == calls  # second run cost nothing
 
 
 def test_daily_budget_cap_blocks_calls(monkeypatch):
@@ -148,12 +150,12 @@ def test_paper_orders_respect_risk_limits_and_track_pnl(monkeypatch):
 
 def test_quotes_and_chart(monkeypatch):
     idx = pd.DataFrame({"NIFTY 50": [100.0, 101.0], "NIFTY BANK": [50.0, 49.0], "SENSEX": [300.0, 303.0]})
-    monkeypatch.setattr(server.data, "index_closes", lambda: idx)
+    monkeypatch.setattr(data, "index_closes", lambda: idx)
     q = client.get("/api/quotes").json()
     assert len(q["stocks"]) == 12 and abs(q["indices"][0]["pct"] - 0.01) < 1e-9
     days = pd.date_range("2025-01-01", periods=300, freq="B")
     df = pd.DataFrame({"Open": 1.0, "High": 2.0, "Low": 0.5, "Close": np.linspace(1, 3, 300), "Volume": 10}, index=days)
-    monkeypatch.setattr(server.data, "ohlc", lambda t: df)
+    monkeypatch.setattr(data, "ohlc", lambda t: df)
     c = client.get("/api/chart/SBIN?range=1M").json()
     assert len(c["candles"]) == 21 and len(c["ma200"]) == 21
     assert client.get("/api/chart/SBIN?range=5Y").status_code == 422
@@ -163,14 +165,14 @@ def test_quotes_survive_index_feed_failure(monkeypatch):
     def down():
         raise ValueError("Yahoo refused")
 
-    monkeypatch.setattr(server.data, "index_closes", down)
+    monkeypatch.setattr(data, "index_closes", down)
     r = client.get("/api/quotes")
     assert r.status_code == 200 and r.json()["indices"] == [] and len(r.json()["stocks"]) == 12
 
 
 def test_rate_limit_blocks_floods(monkeypatch):
-    monkeypatch.setitem(server.LIMITS, "orders", (3, 600))
-    server._hits.clear()
+    monkeypatch.setitem(ratelimit.LIMITS, "orders", (3, 600))
+    ratelimit._hits.clear()
     codes = [
         client.post("/api/orders", headers=H, json={"ticker": "SBIN", "side": "BUY", "qty": 1}).status_code for _ in range(5)
     ]
@@ -190,7 +192,7 @@ def test_unknown_fields_and_oversized_bodies_rejected():
 
 def test_drawdown_halt_blocks_buys_but_allows_sells():
     assert client.post("/api/orders", headers=H, json={"ticker": "SBIN", "side": "BUY", "qty": 1}).json()["status"] == "FILLED"
-    server.SESSIONS["test-session-1"].peak = 10_000_000  # pretend the account was once worth far more
+    sessions.SESSIONS["test-session-1"].peak = 10_000_000  # pretend the account was once worth far more
     buy = client.post("/api/orders", headers=H, json={"ticker": "SBIN", "side": "BUY", "qty": 1}).json()
     assert buy["status"] == "REJECTED" and "halted" in buy["reason"]
     sell = client.post("/api/orders", headers=H, json={"ticker": "SBIN", "side": "SELL", "qty": 1}).json()
@@ -223,3 +225,11 @@ def test_protective_headers():
 def test_short_history_backtest_is_null_not_nan():
     bt = client.get("/api/state?ticker=SBIN", headers=H).json()["backtest"]
     assert bt["brier"] is None and bt["n"] == 0  # 500 synthetic days: too short for a walk-forward forecast
+
+
+def test_ticker_type_matches_the_universe():
+    from typing import get_args
+
+    from api.schemas import Ticker
+
+    assert list(get_args(Ticker)) == list(data.UNIVERSE)

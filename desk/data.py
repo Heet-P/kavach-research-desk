@@ -36,7 +36,6 @@ from .models import Doc
 log = logging.getLogger(__name__)
 
 BENCHMARK = "^NSEI"
-HORIZON_DAYS = 20  # ~4 trading weeks: the forecast horizon used everywhere
 
 # ponytail: fixed 12-stock universe across 8 sectors. Small on purpose: keeps
 # LLM cost bounded and gives the rate-shock something rate-sensitive to move.
@@ -122,26 +121,43 @@ _FUND_FIELDS = [
 ]
 
 
-def fundamentals_doc(ticker: str) -> Doc | None:
-    t = yf.Ticker(f"{ticker}.NS")
-    try:
-        info = t.info or {}
-    except Exception:  # yfinance raises on transient Yahoo errors; fundamentals are optional
-        return None
+def _ratio_lines(ticker: str, info: dict) -> list[str]:
     lines = [
         f"{ticker} {label} is {fmt.format(info[k])}." for k, label, fmt in _FUND_FIELDS if isinstance(info.get(k), (int, float))
     ]
     if mc := info.get("marketCap"):
         lines.append(f"{ticker} market capitalisation is Rs {mc / 1e7:,.0f} crore.")
-    try:  # last 4 reported quarters, straight from the income statement
-        q = t.quarterly_income_stmt
-        for col in list(q.columns)[:4]:
-            rev, ni = q.at["Total Revenue", col], q.at["Net Income", col]
-            if pd.notna(rev) and pd.notna(ni):
-                lines.append(
-                    f"{ticker} quarter ending {col:%Y-%m-%d}: revenue Rs {rev / 1e7:,.0f} crore, net income Rs {ni / 1e7:,.0f} crore."
-                )
-    except Exception as exc:  # missing rows for some issuers (e.g. banks report differently)
+    return lines
+
+
+REVENUE_ROWS = ("Total Revenue", "Operating Revenue")  # Yahoo uses either, depending on the issuer
+
+
+def _quarter_lines(ticker: str, stmt: pd.DataFrame) -> list[str]:
+    """Last 4 reported quarters from the income statement: net income, plus revenue when Yahoo reports it."""
+    crore = 1e7  # 1 crore = 10 million rupees
+    revenue_row = next((r for r in REVENUE_ROWS if r in stmt.index), None)
+    rows = stmt.reindex([revenue_row or "Total Revenue", "Net Income"]).apply(pd.to_numeric, errors="coerce")
+    lines = []
+    for col in list(rows.columns)[:4]:
+        rev, ni = rows[col].to_numpy(dtype=float)
+        if np.isnan(ni):
+            continue
+        revenue = "" if np.isnan(rev) else f"revenue Rs {rev / crore:,.0f} crore, "
+        lines.append(f"{ticker} quarter ending {col:%Y-%m-%d}: {revenue}net income Rs {ni / crore:,.0f} crore.")
+    return lines
+
+
+def fundamentals_doc(ticker: str) -> Doc | None:
+    """Valuation, profitability and the last 4 quarters as citable sentences, or None if Yahoo has nothing."""
+    t = yf.Ticker(f"{ticker}.NS")
+    try:
+        lines = _ratio_lines(ticker, t.info or {})
+    except Exception:  # yfinance raises on transient Yahoo errors; fundamentals are optional
+        return None
+    try:
+        lines += _quarter_lines(ticker, t.quarterly_income_stmt)
+    except Exception as exc:
         log.info("no quarterly income statement for %s: %s", ticker, exc)
     if not lines:
         return None
@@ -194,43 +210,53 @@ def google_news(query: str, limit: int = 8) -> list[dict]:
     return out
 
 
-def news_docs(ticker: str) -> list[Doc]:
-    docs: list[Doc] = []
+def _yahoo_news_docs(ticker: str) -> list[Doc]:
+    docs = []
     try:
-        for n in (yf.Ticker(f"{ticker}.NS").news or [])[:6]:
-            c = n.get("content", n)
-            title, summary = c.get("title", ""), c.get("summary") or c.get("description") or ""
-            publisher = (c.get("provider") or {}).get("displayName", "Yahoo Finance")
-            url = (c.get("canonicalUrl") or {}).get("url", "")
-            if title:
-                docs.append(
-                    Doc(
-                        ticker=ticker,
-                        kind="news",
-                        title=title,
-                        text=f"{title}. {summary}".strip(),
-                        source=publisher,
-                        url=url,
-                        published=c.get("pubDate", ""),
-                        trust=trust_for(publisher),
-                    )
-                )  # url is Yahoo-hosted; rate the real publisher
-    except Exception as exc:  # Yahoo news endpoint is flaky; Google News below still covers us
+        items = (yf.Ticker(f"{ticker}.NS").news or [])[:6]
+    except Exception as exc:  # Yahoo's news endpoint is flaky; Google News still covers us
         log.warning("Yahoo news unavailable for %s: %s", ticker, exc)
-    for n in google_news(f'"{name_of(ticker)}" share'):
-        docs.append(
-            Doc(
-                ticker=ticker,
-                kind="news",
-                title=n["title"],
-                text=n["title"] + ".",
-                source=n["source"],
-                url=n["url"],
-                published=n["published"],
-                trust=trust_for(n["source"], "https://" + n["domain"]),
+        return []
+    for n in items:
+        c = n.get("content", n)
+        title, summary = c.get("title", ""), c.get("summary") or c.get("description") or ""
+        publisher = (c.get("provider") or {}).get("displayName", "Yahoo Finance")
+        if title:  # the url is Yahoo-hosted, so trust is rated on the real publisher's name
+            docs.append(
+                Doc(
+                    ticker=ticker,
+                    kind="news",
+                    title=title,
+                    text=f"{title}. {summary}".strip(),
+                    source=publisher,
+                    url=(c.get("canonicalUrl") or {}).get("url", ""),
+                    published=c.get("pubDate", ""),
+                    trust=trust_for(publisher),
+                )
             )
+    return docs
+
+
+def _google_news_docs(ticker: str) -> list[Doc]:
+    return [
+        Doc(
+            ticker=ticker,
+            kind="news",
+            title=n["title"],
+            text=n["title"] + ".",
+            source=n["source"],
+            url=n["url"],
+            published=n["published"],
+            trust=trust_for(n["source"], "https://" + n["domain"]),
         )
-    return list({d.id: d for d in docs}.values())  # dedupe by content id
+        for n in google_news(f'"{name_of(ticker)}" share')
+    ]
+
+
+def news_docs(ticker: str) -> list[Doc]:
+    """Company headlines from Yahoo Finance and Google News, de-duplicated by content id."""
+    docs = _yahoo_news_docs(ticker) + _google_news_docs(ticker)
+    return list({d.id: d for d in docs}.values())
 
 
 def macro_doc(px: pd.DataFrame) -> Doc:
@@ -446,18 +472,23 @@ NEGATIVE = re.compile(
 )
 
 
+def _tone(title: str) -> int:
+    """+1 if a headline leans positive, -1 if negative, 0 if neutral or balanced."""
+    pos, neg = len(POSITIVE.findall(title)), len(NEGATIVE.findall(title))
+    return (pos > neg) - (neg > pos)
+
+
 def sentiment_doc(ticker: str, docs: list[Doc]) -> Doc | None:
     """Tone of this stock's usable headlines: +1 per positive-leaning, -1 per negative-leaning, averaged."""
     heads = [d for d in docs if d.kind in ("news", "filing") and d.status == "ok" and d.ticker == ticker]
     if not heads:
         return None
-    pos = sum(1 for d in heads if len(POSITIVE.findall(d.title)) > len(NEGATIVE.findall(d.title)))
-    neg = sum(1 for d in heads if len(NEGATIVE.findall(d.title)) > len(POSITIVE.findall(d.title)))
-    net = (pos - neg) / len(heads)
+    tones = [_tone(d.title) for d in heads]
+    pos, neg = tones.count(1), tones.count(-1)
+    net = sum(tones) / len(heads)
     label = "positive" if net > 0.15 else "negative" if net < -0.15 else "mixed"
-    publishers = len({d.source for d in heads})
     text = (
-        f"{ticker} news tone across {len(heads)} recent headlines from {publishers} publishers: "
+        f"{ticker} news tone across {len(heads)} recent headlines from {len({d.source for d in heads})} publishers: "
         f"{pos} positive, {neg} negative, {len(heads) - pos - neg} neutral.\n"
         f"{ticker} net news tone is {net:+.2f} on a scale from -1 to +1, which reads as {label}."
     )

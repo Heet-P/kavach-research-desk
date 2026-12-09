@@ -2,30 +2,40 @@
 
 All results below were measured, not estimated. CI re-runs the automated parts on every push ([workflow](.github/workflows/ci.yml)).
 
-## 1. Automated suite: 80 tests, all passing, 87% line coverage
+## 1. Automated suite: 84 tests, all passing, 89% line coverage
 
 | File | Tests | What it proves |
 |---|---:|---|
 | `tests/test_guard.py` | 17 | All three Market Shock attacks. Hidden-HTML, zero-width, HTML-entity, double-encoded, separator-split, full-width and no-space prompt injections are quarantined. Benign finance wording ("ignored the previous quarter", "new instructions to branches") is not flagged. Coordinated posts are quarantined; one publisher's templated recaps are not. Corroboration must be independent. The URL beats the claimed source name. |
-| `tests/test_server.py` | 21 | Session isolation, input validation (unknown fields, ticker allow-list, session-ID pattern), 5 MB upload cap, 413 on oversized bodies, per-IP rate limit that rotating session IDs can't get around, a hidden instruction in PDF metadata, malformed PDF → 422, the SSE debate stream, paper orders under every risk limit, drawdown halt (buys blocked, sells allowed), quotes surviving a Yahoo outage, security headers, SSRF blocking |
-| `tests/test_data.py` | 11 | NSE filings matched by exact legal name ("ITC" ≠ "ITC Hotels"), SEBI link repair, RBI monetary-policy filter, sentiment computed only from firewalled headlines, a dead feed reported rather than raised, an **XML entity bomb refused** (defusedxml), Google News parsing, computed market sentences are citable |
+| `tests/test_server.py` | 22 | The ticker type always matches the stock universe. Session isolation, input validation (unknown fields, ticker allow-list, session-ID pattern), 5 MB upload cap, 413 on oversized bodies, per-IP rate limit that rotating session IDs can't get around, a hidden instruction in PDF metadata, malformed PDF → 422, the SSE debate stream, paper orders under every risk limit, drawdown halt (buys blocked, sells allowed), quotes surviving a Yahoo outage, security headers, SSRF blocking |
+| `tests/test_data.py` | 12 | Quarterly results parsed from both of Yahoo's statement layouts. NSE filings matched by exact legal name ("ITC" ≠ "ITC Hotels"), SEBI link repair, RBI monetary-policy filter, sentiment computed only from firewalled headlines, a dead feed reported rather than raised, an **XML entity bomb refused** (defusedxml), Google News parsing, computed market sentences are citable |
 | `tests/test_quant.py` | 8 | Base-rate shrinkage, LLM influence capped, every portfolio limit including forced de-risking, pre-trade risk checks, **walk-forward backtest has no look-ahead** (tampering with future prices leaves past forecasts unchanged) |
 | `tests/test_cite.py` | 8 | Fabricated quotes and invented numbers rejected, quarantined sources not citable, whitespace and case tolerated |
-| `tests/test_browser.py` | 6 | Real Chromium against the real server. **axe-core WCAG 2.1 A/AA: zero violations** in light mode, dark mode, all six views, mobile (360 px, no horizontal scroll), the order ticket, and after a poisoned document is added through the UI. The skip link works by keyboard. |
+| `tests/test_browser.py` | 7 | Real Chromium against the real server. **A full session under the real CSP produces zero console errors.** **axe-core WCAG 2.1 A/AA: zero violations** in light mode, dark mode, all six views, mobile (360 px, no horizontal scroll), the order ticket, and after a poisoned document is added through the UI. The skip link works by keyboard. |
 | `tests/test_llm.py` | 5 | 429/503 retried, a retired Judge model falls back permanently, non-retryable errors surface, the daily call budget is enforced, newest-model discovery |
-| `tests/test_agents.py` | 4 | Hallucinated claims never reach round 2 or the Judge, quarantined text never enters any prompt, the Judge can't move the probability without verified reasons, the guardrail strips promissory language |
+| `tests/test_agents.py` | 5 | On a re-run the Judge gets an exact list of new evidence. Hallucinated claims never reach round 2 or the Judge, quarantined text never enters any prompt, the Judge can't move the probability without verified reasons, the guardrail strips promissory language |
 
 The suite is offline and needs no API key: market data, feeds and the LLM are stubbed in tests.
 
 ```
-desk/agents.py 99% · desk/cite.py 98% · desk/quant.py 97% · desk/models.py 100%
-desk/guard.py 88% · server.py 88% · desk/backtest.py 80% · desk/llm.py 77% · desk/data.py 69%
-TOTAL 87%
+desk/agents.py 100% · desk/models.py 100% · server.py 99% · desk/cite.py 98% · api/trading.py 98% · desk/quant.py 97%
+api/sessions.py 97% · api/drill.py 95% · api/feed.py 94% · api/ratelimit.py 92% · desk/guard.py 89% · api/market.py 82%
+api/runner.py 80% · desk/backtest.py 80% · desk/llm.py 78% · desk/data.py 72%
+TOTAL 89%
 ```
 Most of the uncovered lines in `data.py` and `llm.py` are live-network paths (yfinance and the Gemini SDK). They're exercised by the live checks in section 3 instead.
 
-## 2. Static analysis
-`ruff check .` passes with **zero findings** using pyflakes, pycodestyle, bugbear, isort, pyupgrade, simplify and **bandit security rules (S)**. `ruff format --check .` is clean. The source has been scanned for hidden Unicode (Cf/Cc) characters and contains none.
+## 2. Static analysis and code quality
+| Check | Result |
+|---|---|
+| `ruff check .`: pyflakes, pycodestyle, bugbear, isort, pyupgrade, simplify, **bandit security rules** | **0 findings** |
+| `ruff format --check .` | clean |
+| `mypy` (19 modules) | **0 errors**, with no blanket `type: ignore` |
+| Cyclomatic complexity (`radon cc`) | **Every function is grade A or B. Average A (3.4).** The former hotspots (firewall `E 37`, desk `D 30`) were split into one function per firewall layer and per desk step. |
+| Maintainability index (`radon mi`) | every module grade A |
+| Dead code (`vulture`, 80% confidence) | none |
+| Hidden Unicode (Cf/Cc) in source | none |
+| JavaScript | 8 ES modules, each with a single responsibility, syntax-checked in CI. No framework or build step. |
 
 ## 3. Live checks (real network, real model)
 

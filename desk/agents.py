@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from . import cite, quant
 from .guard import escape_for_prompt
+from .llm import Tier
 from .models import AgentArgument, Claim, Doc, Explainer, GuardCheck, Verdict
 
 T = TypeVar("T", bound=BaseModel)
@@ -36,7 +37,9 @@ DISCLAIMER = (
 
 
 class LLM(Protocol):
-    def json(self, system: str, prompt: str, schema: type[T], tier: str = "fast") -> T: ...
+    """Anything that returns schema-validated JSON: the Gemini client, or a scripted fake in tests."""
+
+    def json(self, system: str, prompt: str, schema: type[T], tier: Tier = "fast") -> T: ...
 
 
 RULES = """
@@ -97,40 +100,52 @@ class Analysis:
     created: str = field(default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds"))
 
     @property
-    def direction(self) -> str:
-        return "outperform" if self.probability >= 0.5 else "underperform"
-
-    @property
     def headline(self) -> str:
         p = self.probability if self.probability >= 0.5 else 1 - self.probability
         return f"{p:.0%} probability {self.ticker} {'beats' if self.probability >= 0.5 else 'lags'} the NIFTY 50 over the next 4 weeks"
 
 
-def analyse(
-    ticker: str,
-    name: str,
-    docs: list[Doc],
-    p0: float,
-    llm: LLM,
-    previous: Analysis | None = None,
-    rounds: int = 2,
-    emit: Callable[[dict], None] = lambda event: None,
-) -> Analysis:
-    """Run the full desk. `emit` receives progress events so the UI can stream the debate live."""
-    relevant = [d for d in docs if d.ticker in (ticker, "MACRO")]
-    used = [d for d in relevant if d.status == "ok"]
-    excluded = [d for d in relevant if d.status != "ok"]
-    index = {d.id: d for d in relevant}  # include excluded so "cites quarantined doc" is reported precisely
-    evidence = evidence_block(used)
-    emit({"type": "evidence", "used": len(used), "excluded": len(excluded)})
-    rejected: list[tuple[str, Claim, str]] = []
-    suspicious: set[str] = set()
+def _no_progress(_event: dict) -> None:
+    """Default progress sink when the caller does not stream events."""
 
-    def checked(role: str, rnd: int, arg: AgentArgument) -> AgentArgument:
-        ok, bad = cite.split(arg.claims, index)
-        rejected.extend((role, c, why) for c, why in bad)
-        suspicious.update(arg.suspicious_docs)
-        emit(
+
+def evidence_diff(previous: Analysis, used: list[Doc]) -> str:
+    """What changed in the evidence since the previous verdict, so the judge's 'what changed' is a diff, not a guess."""
+    seen, now = {d.id for d in previous.used}, {d.id for d in used}
+    lines = [f"- NEW {d.id} ({d.source}, trust {d.trust}): {escape_for_prompt(d.title[:160])}" for d in used if d.id not in seen]
+    lines += [f"- REMOVED {d.id}: {escape_for_prompt(d.title[:120])}" for d in previous.used if d.id not in now]
+    return "\n".join(lines) or "- none: the evidence set is identical"
+
+
+def excluded_summary(excluded: list[Doc]) -> str:
+    """Items the firewall refused, described without ever repeating quarantined text."""
+    lines = [
+        f"- {'UNVERIFIED: ' + d.title[:120] if d.status == 'unverified' else 'A suspicious item'} -> "
+        f"{d.flags[-1] if d.flags else d.status}"
+        for d in excluded
+    ]
+    return "\n".join(lines) or "- none"
+
+
+class _DeskRun:
+    """One analysis of one stock. Holds the shared state the debate, judge and explainer steps need."""
+
+    def __init__(self, ticker: str, name: str, docs: list[Doc], llm: LLM, emit: Callable[[dict], None]):
+        relevant = [d for d in docs if d.ticker in (ticker, "MACRO")]
+        self.ticker, self.name, self.llm, self.emit = ticker, name, llm, emit
+        self.used = [d for d in relevant if d.status == "ok"]
+        self.excluded = [d for d in relevant if d.status != "ok"]
+        self.index = {d.id: d for d in relevant}  # includes excluded docs, so "cites a quarantined doc" is precise
+        self.evidence = evidence_block(self.used)
+        self.rejected: list[tuple[str, Claim, str]] = []
+        self.suspicious: set[str] = set()
+
+    def verified(self, role: str, rnd: int, arg: AgentArgument) -> AgentArgument:
+        """Drop unverifiable claims before anyone else sees them, record them, and stream the round."""
+        ok, bad = cite.split(arg.claims, self.index)
+        self.rejected.extend((role, c, why) for c, why in bad)
+        self.suspicious.update(arg.suspicious_docs)
+        self.emit(
             {
                 "type": "argument",
                 "role": role,
@@ -142,88 +157,113 @@ def analyse(
         )
         return arg.model_copy(update={"claims": ok})
 
-    def run(role: str, extra: str = "", rnd: int = 1) -> AgentArgument:
-        system = f"You are {ROLES[role].format(name=name, t=ticker)}\n{RULES}"
-        prompt = f"EVIDENCE:\n{evidence}\n{extra}\nReturn 3-6 claims."
-        return checked(role, rnd, llm.json(system, prompt, AgentArgument))
+    def agent(self, role: str, extra: str = "", rnd: int = 1) -> AgentArgument:
+        system = f"You are {ROLES[role].format(name=self.name, t=self.ticker)}\n{RULES}"
+        prompt = f"EVIDENCE:\n{self.evidence}\n{extra}\nReturn 3-6 claims."
+        return self.verified(role, rnd, self.llm.json(system, prompt, AgentArgument))
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        debate = {r: [a] for r, a in zip(ROLES, pool.map(run, ROLES), strict=True)}
-        if rounds >= 2:
-
-            def rebut(role: str) -> AgentArgument:
-                others = "\n".join(
-                    f"{o.upper()} argued: {debate[o][0].summary}\n{_claims_text(debate[o][0].claims)}" for o in ROLES if o != role
-                )
-                return run(
-                    role,
-                    f"\nROUND 2. The other analysts said (claims below already passed verification):\n{others}\n"
-                    "Rebut their weakest points with evidence and concede the valid ones.",
-                    rnd=2,
-                )
-
-            for r, a in zip(ROLES, pool.map(rebut, ROLES), strict=True):
-                debate[r].append(a)
-
-    all_claims = "\n\n".join(
-        f"{r.upper()} (final position): {args[-1].summary}\n" + _claims_text([c for a in args for c in a.claims])
-        for r, args in debate.items()
-    )
-    prev = ""
-    if previous:
-        # Tell the judge precisely what is new, so "what changed" is grounded in a diff, not a guess.
-        seen = {d.id for d in previous.used}
-        fresh = [d for d in used if d.id not in seen]
-        gone = [d for d in previous.used if d.id not in {u.id for u in used}]
-        delta = "\n".join(f"- NEW {d.id} ({d.source}, trust {d.trust}): {escape_for_prompt(d.title[:160])}" for d in fresh)
-        delta += "".join(f"\n- REMOVED {d.id}: {escape_for_prompt(d.title[:120])}" for d in gone)
-        prev = (
-            f"\nPREVIOUS VERDICT ({previous.created}): {previous.headline}. Thesis: {previous.verdict.thesis}\n"
-            f"EVIDENCE CHANGES SINCE THEN:\n{delta or '- none: the evidence set is identical'}\n"
-            "In what_changed, address each NEW item by its id: say whether it moved the probability, in which direction "
-            "and why, or why it did not (for example because it repeats news already reflected). Never claim there is no "
-            "new evidence when NEW items are listed."
+    def rebuttal(self, role: str, debate: dict[str, list[AgentArgument]]) -> AgentArgument:
+        others = "\n".join(
+            f"{o.upper()} argued: {debate[o][0].summary}\n{_claims_text(debate[o][0].claims)}" for o in ROLES if o != role
         )
-    judge_sys = (
-        f"You are the JUDGE of an equity research desk for {name} ({ticker}). Weigh the debate and form a balanced thesis "
-        f"on whether it will outperform the NIFTY 50 over the next 20 trading days.\n{RULES}"
-    )
-    judge_prompt = (
-        f"EVIDENCE:\n{evidence}\n\nDEBATE (all claims verified):\n{all_claims}\n\n"
-        f"QUANT BASE RATE: historically {ticker} beat NIFTY 50 in {p0:.0%} of 20-day windows (shrunk toward 50%). "
-        f"Your `adjustment` is a log-odds shift from this base rate in [-0.8, 0.8]; positive = more likely to outperform. "
-        f"Use 0 if the evidence is mixed or weak. Calibrate: most well-evidenced views move 0.1-0.4.{prev}"
-    )
-    emit({"type": "judge"})
-    verdict = llm.json(judge_sys, judge_prompt, Verdict, tier="smart")  # the call where reasoning quality matters most
-    reasons, bad_r = cite.split(verdict.reasons, index)
-    risks, bad_k = cite.split(verdict.risks, index)
-    rejected.extend(("judge", c, why) for c, why in bad_r + bad_k)
-    adjustment = verdict.adjustment if reasons else 0.0  # no verified evidence -> stay at the base rate
-    thesis, hits = guardrail(verdict.thesis)
-    verdict = verdict.model_copy(update={"reasons": reasons, "risks": risks, "adjustment": adjustment, "thesis": thesis})
-    p = quant.final_probability(p0, adjustment)
-    emit({"type": "explainer"})
-
-    ignored = (
-        "\n".join(
-            f"- {'UNVERIFIED: ' + d.title[:120] if d.status == 'unverified' else 'A suspicious item'} -> {d.flags[-1] if d.flags else d.status}"
-            for d in excluded
+        return self.agent(
+            role,
+            f"\nROUND 2. The other analysts said (claims below already passed verification):\n{others}\n"
+            "Rebut their weakest points with evidence and concede the valid ones.",
+            rnd=2,
         )
-        or "- none"
+
+    def debate(self, rounds: int) -> dict[str, list[AgentArgument]]:
+        """Bull, Bear and Skeptic in parallel; round 2 sees only claims that passed verification."""
+        with ThreadPoolExecutor(max_workers=len(ROLES)) as pool:
+            debate = {r: [a] for r, a in zip(ROLES, pool.map(self.agent, ROLES), strict=True)}
+            if rounds >= 2:
+                rebuttals = pool.map(lambda role: self.rebuttal(role, debate), ROLES)
+                for r, a in zip(ROLES, rebuttals, strict=True):
+                    debate[r].append(a)
+        return debate
+
+    def judge(self, debate: dict[str, list[AgentArgument]], p0: float, previous: Analysis | None) -> tuple[Verdict, int]:
+        """The judge's verdict with unverified reasons removed; no verified reason means no move off the base rate."""
+        all_claims = "\n\n".join(
+            f"{r.upper()} (final position): {args[-1].summary}\n" + _claims_text([c for a in args for c in a.claims])
+            for r, args in debate.items()
+        )
+        prev = ""
+        if previous:
+            prev = (
+                f"\nPREVIOUS VERDICT ({previous.created}): {previous.headline}. Thesis: {previous.verdict.thesis}\n"
+                f"EVIDENCE CHANGES SINCE THEN:\n{evidence_diff(previous, self.used)}\n"
+                "In what_changed, address each NEW item by its id: say whether it moved the probability, in which direction "
+                "and why, or why it did not (for example because it repeats news already reflected). Never claim there is no "
+                "new evidence when NEW items are listed."
+            )
+        system = (
+            f"You are the JUDGE of an equity research desk for {self.name} ({self.ticker}). Weigh the debate and form a "
+            f"balanced thesis on whether it will outperform the NIFTY 50 over the next 20 trading days.\n{RULES}"
+        )
+        prompt = (
+            f"EVIDENCE:\n{self.evidence}\n\nDEBATE (all claims verified):\n{all_claims}\n\n"
+            f"QUANT BASE RATE: historically {self.ticker} beat NIFTY 50 in {p0:.0%} of 20-day windows (shrunk toward 50%). "
+            f"Your `adjustment` is a log-odds shift from this base rate in [-0.8, 0.8]; positive = more likely to outperform. "
+            f"Use 0 if the evidence is mixed or weak. Calibrate: most well-evidenced views move 0.1-0.4.{prev}"
+        )
+        self.emit({"type": "judge"})
+        verdict = self.llm.json(system, prompt, Verdict, tier="smart")  # the call where reasoning quality matters most
+        reasons, bad_reasons = cite.split(verdict.reasons, self.index)
+        risks, bad_risks = cite.split(verdict.risks, self.index)
+        self.rejected.extend(("judge", c, why) for c, why in bad_reasons + bad_risks)
+        thesis, removed = guardrail(verdict.thesis)
+        adjustment = verdict.adjustment if reasons else 0.0
+        update = {"reasons": reasons, "risks": risks, "adjustment": adjustment, "thesis": thesis}
+        return verdict.model_copy(update=update), removed
+
+    def explain(self, verdict: Verdict, p: float, p0: float) -> tuple[Explainer, int]:
+        """Plain-language English and Hindi summary, with promissory sentences filtered out."""
+        self.emit({"type": "explainer"})
+        exp = self.llm.json(
+            "You explain stock research to a first-time Indian retail investor in plain, warm, simple language. "
+            "No jargon without explanation. Education, not advice: never say buy/sell, never promise returns. "
+            "Mention that this is a probability, what could go wrong, and why some items were ignored.",
+            f"STOCK: {self.name} ({self.ticker})\nFORECAST: {p:.0%} probability it beats the NIFTY 50 over the next 4 weeks "
+            f"(base rate {p0:.0%}).\nTHESIS: {verdict.thesis}\nKEY REASONS:\n{_claims_text(verdict.reasons)}\n"
+            f"RISKS:\n{_claims_text(verdict.risks)}\nITEMS THE DESK REFUSED TO USE:\n{excluded_summary(self.excluded)}",
+            Explainer,
+        )
+        english, removed = guardrail(exp.english)
+        return exp.model_copy(update={"english": english}), removed
+
+
+def analyse(
+    ticker: str,
+    name: str,
+    docs: list[Doc],
+    p0: float,
+    llm: LLM,
+    previous: Analysis | None = None,
+    rounds: int = 2,
+    emit: Callable[[dict], None] | None = None,
+) -> Analysis:
+    """Run the full desk: debate, verify, judge, explain. `emit` streams progress events to the UI."""
+    run = _DeskRun(ticker, name, docs, llm, emit or _no_progress)
+    run.emit({"type": "evidence", "used": len(run.used), "excluded": len(run.excluded)})
+    debate = run.debate(rounds)
+    verdict, removed_judge = run.judge(debate, p0, previous)
+    p = quant.final_probability(p0, verdict.adjustment)
+    explainer, removed_explainer = run.explain(verdict, p, p0)
+    return Analysis(
+        ticker,
+        p0,
+        p,
+        verdict,
+        explainer,
+        debate,
+        run.rejected,
+        run.suspicious,
+        run.used,
+        run.excluded,
+        removed_judge + removed_explainer,
     )
-    exp = llm.json(
-        "You explain stock research to a first-time Indian retail investor in plain, warm, simple language. "
-        "No jargon without explanation. Education, not advice: never say buy/sell, never promise returns. "
-        "Mention that this is a probability, what could go wrong, and why some items were ignored.",
-        f"STOCK: {name} ({ticker})\nFORECAST: {p:.0%} probability it beats the NIFTY 50 over the next 4 weeks "
-        f"(base rate {p0:.0%}).\nTHESIS: {thesis}\nKEY REASONS:\n{_claims_text(reasons)}\nRISKS:\n{_claims_text(risks)}\n"
-        f"ITEMS THE DESK REFUSED TO USE:\n{ignored}",
-        Explainer,
-    )
-    english, h2 = guardrail(exp.english)
-    exp = exp.model_copy(update={"english": english})
-    return Analysis(ticker, p0, p, verdict, exp, debate, rejected, suspicious, used, excluded, hits + h2)
 
 
 def semantic_check(llm: LLM, text: str) -> GuardCheck:

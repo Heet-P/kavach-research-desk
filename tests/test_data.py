@@ -150,3 +150,17 @@ def test_hostile_xml_is_refused_not_expanded(monkeypatch):
     monkeypatch.setattr(data.urllib.request, "urlopen", lambda *a, **k: R())
     data._feeds.pop("SEBI", None)
     assert data.feed("SEBI") == [] and data.SOURCE_STATUS["SEBI"] == "unavailable"  # defusedxml rejects entities
+
+
+def test_quarter_lines_handle_both_yahoo_layouts():
+    import pandas as pd
+
+    cols = pd.to_datetime(["2026-09-30", "2026-06-30"])
+    full = pd.DataFrame({cols[0]: [2.5e11, 4.0e10], cols[1]: [None, 3.0e10]}, index=["Total Revenue", "Net Income"])
+    assert data._quarter_lines("TCS", full) == [
+        "TCS quarter ending 2026-09-30: revenue Rs 25,000 crore, net income Rs 4,000 crore.",
+        "TCS quarter ending 2026-06-30: net income Rs 3,000 crore.",  # revenue missing: still report profit
+    ]
+    operating = pd.DataFrame({cols[0]: [1.0e11, 2.0e10]}, index=["Operating Revenue", "Net Income"])
+    assert "revenue Rs 10,000 crore" in data._quarter_lines("SBIN", operating)[0]
+    assert data._quarter_lines("X", pd.DataFrame(index=["Interest Income"], columns=cols)) == []  # nothing usable

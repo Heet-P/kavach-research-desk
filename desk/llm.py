@@ -16,7 +16,7 @@ import re
 import threading
 import time
 from datetime import date
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel
 
@@ -24,6 +24,9 @@ T = TypeVar("T", bound=BaseModel)
 Tier = Literal["fast", "smart"]
 
 FALLBACK = {"fast": "gemini-2.5-flash", "smart": "gemini-2.5-pro"}
+RETRYABLE = frozenset({429, 500, 502, 503, 504})  # rate limit and transient server errors
+UNAVAILABLE = frozenset({403, 404})  # model retired or not enabled for this key
+MAX_ATTEMPTS = 5
 
 
 class BudgetExceeded(RuntimeError):
@@ -38,21 +41,22 @@ def newest(names: list[str], family: str) -> str | None:
 
 
 class Gemini:
+    """Gemini client used by the agents. Thread-safe: the three debaters call it in parallel."""
+
     def __init__(self, api_key: str):
         from google import genai  # lazy: tests and offline tools never import the SDK
 
         self.client = genai.Client(api_key=api_key)
         self.models = self._discover()
         self.calls = self.tokens_in = self.tokens_out = 0
-        self._lock = threading.Lock()  # agents call from parallel threads
-        # Hard spend guard: a public demo link must not be able to drain the API credit.
+        self._lock = threading.Lock()
         self.daily_cap = int(os.getenv("MAX_LLM_CALLS_PER_DAY", "300"))
         self._day, self._today = date.today(), 0
 
     def _discover(self) -> dict[str, str]:
         try:
             names = [
-                m.name.removeprefix("models/")
+                (m.name or "").removeprefix("models/")
                 for m in self.client.models.list()
                 if "generateContent" in (m.supported_actions or [])
             ]
@@ -63,39 +67,55 @@ class Gemini:
             "smart": os.getenv("GEMINI_JUDGE_MODEL") or newest(names, "pro") or FALLBACK["smart"],
         }
 
-    def json(self, system: str, prompt: str, schema: type[T], tier: Tier = "fast") -> T:
-        from google.genai import errors, types
-
-        cfg = types.GenerateContentConfig(
-            system_instruction=system, response_mime_type="application/json", response_schema=schema, temperature=0.2
-        )
-        model = self.models[tier]
+    def _reserve_call(self) -> None:
+        """Count the call against today's cap before making it, so parallel agents cannot overshoot."""
         with self._lock:
             if self._day != date.today():
                 self._day, self._today = date.today(), 0
             if self._today >= self.daily_cap:
                 raise BudgetExceeded(f"Daily AI budget of {self.daily_cap} calls reached. It resets at midnight.")
-            self._today += 1  # reserve before calling so parallel agents can't overshoot the cap
-        for attempt in range(5):
+            self._today += 1
+
+    def _generate(self, prompt: str, cfg: Any, tier: Tier) -> Any:
+        """Call the model, retrying transient errors with exponential back-off.
+
+        A judge model that is retired or not enabled for this key is replaced by the fast model for
+        good, so one unavailable model never fails every analysis at its final step.
+        """
+        from google.genai import errors
+
+        model = self.models[tier]
+        for attempt in range(MAX_ATTEMPTS):
             try:
-                r = self.client.models.generate_content(model=model, contents=prompt, config=cfg)
-                break
+                return self.client.models.generate_content(model=model, contents=prompt, config=cfg)
             except errors.APIError as e:
-                # Judge model retired or not enabled for this key (404/403): switch the smart tier to the
-                # fast model for good, rather than failing every analysis at the final step.
-                if e.code in (403, 404) and tier == "smart" and model != self.models["fast"]:
+                if e.code in UNAVAILABLE and tier == "smart" and model != self.models["fast"]:
                     self.models["smart"] = model = self.models["fast"]
                     continue
-                # 429 = rate limit, 5xx = transient: back off. Pro over quota -> degrade to Flash, don't fail.
-                if e.code == 429 and tier == "smart" and attempt >= 1:
-                    model = self.models["fast"]
-                if e.code in (429, 500, 502, 503, 504) and attempt < 4:
-                    time.sleep(3 * 2**attempt)
-                    continue
-                raise
+                if e.code not in RETRYABLE or attempt == MAX_ATTEMPTS - 1:
+                    raise
+                if e.code == 429 and tier == "smart":
+                    model = self.models["fast"]  # the stronger model is over quota: degrade instead of failing
+                time.sleep(3 * 2**attempt)
+        raise RuntimeError("unreachable: the retry loop always returns or raises")
+
+    def _meter(self, response: Any) -> None:
+        usage = response.usage_metadata
         with self._lock:
-            u = r.usage_metadata
             self.calls += 1
-            self.tokens_in += (u.prompt_token_count or 0) if u else 0
-            self.tokens_out += (u.candidates_token_count or 0) if u else 0
-        return r.parsed if isinstance(r.parsed, schema) else schema.model_validate_json(r.text)
+            self.tokens_in += (usage.prompt_token_count or 0) if usage else 0
+            self.tokens_out += (usage.candidates_token_count or 0) if usage else 0
+
+    def json(self, system: str, prompt: str, schema: type[T], tier: Tier = "fast") -> T:
+        """Structured call: the response is forced to match `schema` (Gemini response_schema) and validated."""
+        from google.genai import types
+
+        cfg = types.GenerateContentConfig(
+            system_instruction=system, response_mime_type="application/json", response_schema=schema, temperature=0.2
+        )
+        self._reserve_call()
+        response = self._generate(prompt, cfg, tier)
+        self._meter(response)
+        if isinstance(response.parsed, schema):
+            return response.parsed
+        return schema.model_validate_json(response.text or "{}")

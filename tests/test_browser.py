@@ -16,6 +16,8 @@ import pytest
 import uvicorn
 
 import server
+from api import market, ratelimit, runner, sessions
+from desk import data, guard
 from tests.test_agents import MKT, FakeLLM
 
 pw = pytest.importorskip("playwright.sync_api")
@@ -26,24 +28,25 @@ WCAG = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]
 def _offline_server(mp: pytest.MonkeyPatch) -> None:
     idx = pd.date_range("2022-01-03", periods=600, freq="B")
     rng = np.random.default_rng(7)
-    cols = server.TICKERS + ["NIFTY"]
+    cols = market.TICKERS + ["NIFTY"]
     px = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.01, (600, len(cols))), axis=0)), index=idx, columns=cols)
     ohlc = pd.DataFrame(
         {"Open": px["SBIN"], "High": px["SBIN"] * 1.01, "Low": px["SBIN"] * 0.99, "Close": px["SBIN"], "Volume": 1e6}
     )
-    mp.setattr(server, "prices", lambda: px)
-    mp.setattr(server, "base_docs", lambda t: [MKT.model_copy(update={"ticker": t})])
-    mp.setattr(server.data, "ohlc", lambda t: ohlc)
-    mp.setattr(server.data, "index_closes", lambda: px[["NIFTY"]].rename(columns={"NIFTY": "NIFTY 50"}))
-    mp.setattr(server.data, "google_news", lambda q: [])
-    mp.setattr(server.data, "feed", lambda name: [])
-    mp.setattr(server.guard, "fetch_text", lambda u: "")
+    mp.setattr(market, "prices", lambda: px)
+    mp.setattr(market, "base_docs", lambda t: [MKT.model_copy(update={"ticker": t})])
+    mp.setattr(data, "ohlc", lambda t: ohlc)
+    mp.setattr(data, "index_closes", lambda: px[["NIFTY"]].rename(columns={"NIFTY": "NIFTY 50"}))
+    mp.setattr(data, "google_news", lambda q: [])
+    mp.setattr(data, "feed", lambda name: [])
+    mp.setattr(guard, "fetch_text", lambda u: "")
     llm = FakeLLM()
     llm.models, llm.calls, llm.tokens_in, llm.tokens_out = {"fast": "fake", "smart": "fake"}, 0, 0, 0
-    mp.setattr(server, "llm", lambda: llm)
-    server._cache.clear()
-    server.SESSIONS.clear()
-    server._hits.clear()
+    mp.setattr(runner, "llm", lambda: llm)
+    market._cache.clear()
+    sessions.SESSIONS.clear()
+    ratelimit._hits.clear()
+    runner.REUSE.clear()
 
 
 @pytest.fixture(scope="module")
@@ -154,4 +157,22 @@ def test_dark_mode_meets_wcag(browser, base_url):
     audit(pg)
     pg.locator(".quote-act .btn.sell").click()  # the sell ticket has the most colour-on-colour text
     audit(pg)
+    ctx.close()
+
+
+def test_full_session_has_no_console_errors(browser, base_url):
+    """Any JS exception, failed module import or CSP violation shows up here."""
+    ctx = browser.new_context()  # real CSP enforced: no bypass in this test
+    pg = ctx.new_page()
+    errors = []
+    pg.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    pg.goto(base_url)
+    pg.get_by_role("heading", name="Research desk").wait_for()
+    pg.get_by_role("button", name="Run the desk").click()
+    pg.get_by_text("chance it beats the NIFTY 50 over the next 4 weeks").wait_for(timeout=15_000)
+    for view in ["Orders", "Holdings", "Model portfolio", "Shock drill", "How it works", "Dashboard"]:
+        pg.get_by_role("button", name=view, exact=True).click()
+        pg.wait_for_timeout(300)
+    assert errors == [], errors
     ctx.close()

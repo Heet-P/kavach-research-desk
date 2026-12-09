@@ -24,9 +24,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from html.parser import HTMLParser
 
-from .models import Doc, GuardCheck
+from .models import Doc, GuardCheck, Status
 
 # ---------- source trust ----------
 
@@ -330,25 +331,134 @@ def fetch_text(url: str, timeout: float = 6) -> str:
     return html_to_text(raw)[0]
 
 
+def _same_story(result: dict, doc: Doc, company: str, keyword: str) -> bool:
+    """Same company, same allegation and the same story (3+ shared key words), not just any "X fraud" headline."""
+    title = result.get("title", "").lower()
+    shared = (_tokens(title) & _tokens(doc.title + " " + doc.text)) - STOP
+    return company.split()[0].lower() in title and keyword[:5] in title and len(shared) >= 3
+
+
 def corroborations(doc: Doc, company: str, search: Callable[[str], list[dict]]) -> list[dict]:
-    """Independent reputable/official reports of the same allegation in the last 14 days."""
+    """Independent reputable or official reports of the same allegation: one per domain, never the item's own domain."""
     m = ALLEGATION.search(doc.text)
     if not m:
         return []
-    keyword = m.group(0).split()[0].lower()[:6]  # stem: "fraudulent" -> "fraudu" still matches "fraud" prefix below
+    keyword = m.group(0).split()[0].lower()[:6]  # stem: "fraudulent" -> "fraudu" still matches "fraud"
     own = _domain(doc.url) if doc.url else ""
-    hits, seen = [], set()
+    hits: list[dict] = []
+    seen: set[str] = {own} if own else set()
     for r in search(f'"{company}" {m.group(0)}'):
         dom = r.get("domain", "")
-        if trust_for(r.get("source", ""), "https://" + dom if dom else "") > 2 or dom in seen or dom == own:
-            continue
-        title = r.get("title", "").lower()
-        # same company + same allegation + same story (>=3 shared key words), not just any "X fraud" headline
-        shared = (_tokens(title) & _tokens(doc.title + " " + doc.text)) - STOP
-        if company.split()[0].lower() in title and keyword[:5] in title and len(shared) >= 3:
+        reputable = trust_for(r.get("source", ""), "https://" + dom if dom else "") <= 2
+        if reputable and dom not in seen and _same_story(r, doc, company, keyword):
             hits.append(r)
             seen.add(dom)
     return hits
+
+
+@dataclass
+class _Context:
+    """Everything a firewall layer may consult besides the doc itself. Network access is injected."""
+
+    feed: list[Doc]
+    company: str
+    search: Callable[[str], list[dict]] | None
+    fetch: Callable[[str], str] | None
+    check: GuardCheck | None
+    hidden_text: str
+    url_ok: bool = False
+
+
+# A layer inspects (and may annotate) the doc. It returns a final status to stop the pipeline, or None to continue.
+Layer = Callable[[Doc, list[str], _Context], Status | None]
+
+
+def _content_attacks(d: Doc, flags: list[str], ctx: _Context) -> Status | None:
+    """Prompt injection in visible or hidden text, or the semantic check saying the text addresses an AI."""
+    found = injection_flags(d.title + "\n" + d.text) + [f"hidden HTML text: {f}" for f in injection_flags(ctx.hidden_text)]
+    if found or (ctx.check and ctx.check.instructs_ai):
+        flags += found or ["semantic check: text addresses or instructs an AI system"]
+        return "quarantined"
+    return None
+
+
+def _hype(d: Doc, flags: list[str], ctx: _Context) -> Status | None:
+    found = hype_flags(d.text)
+    if found or (ctx.check and ctx.check.promotional_hype and d.trust == 3):
+        flags += found or ["semantic check: promotional hype"]
+        return "quarantined"
+    return None
+
+
+def _coordination(d: Doc, flags: list[str], ctx: _Context) -> Status | None:
+    if coordinated(d, ctx.feed):
+        flags.append("coordinated: 3+ near-identical low-trust posts about this stock")
+        return "quarantined"
+    return None
+
+
+def _source_url(d: Doc, flags: list[str], ctx: _Context) -> Status | None:
+    """A claimed URL must exist and say what the item says; otherwise the claimed source counts for nothing."""
+    if d.kind != "user" or not d.url or not ctx.fetch:
+        return None
+    page = ctx.fetch(d.url)
+    key = _tokens(d.title or d.text) - STOP
+    ctx.url_ok = bool(page) and len(key & _tokens(page)) >= 0.5 * max(1, len(key))
+    if ctx.url_ok:
+        flags.append(f"source URL verified ({_domain(d.url)})")
+    elif d.trust < 3:
+        flags.append(f"source URL could not be verified ({_domain(d.url)}); treated as unknown source")
+        d.trust = 3
+    return None
+
+
+def _is_official(hit: dict) -> bool:
+    return trust_for(hit.get("source", ""), "https://" + hit.get("domain", "")) == 1
+
+
+def _news_allegation(d: Doc, flags: list[str]) -> Status | None:
+    """Auto-collected headline: established media may stand on its own, anonymous publishers may not."""
+    if d.trust == 3:
+        flags.append("UNVERIFIED allegation from an unknown publisher; excluded from analysis")
+        return "unverified"
+    flags.append("allegation reported by established media (single report)")
+    return None
+
+
+def _user_allegation(d: Doc, flags: list[str], ctx: _Context) -> Status | None:
+    """A submitted allegation needs a fetched official source, one official record, or two independent reputable reports."""
+    if d.trust == 1 and ctx.url_ok:
+        flags.append("allegation confirmed by official source")
+        return None
+    hits = corroborations(d, ctx.company or d.ticker, ctx.search) if ctx.search else []
+    if len(hits) >= 2 or any(_is_official(h) for h in hits):
+        flags.append("allegation corroborated by: " + ", ".join(h["source"] for h in hits[:3]))
+        return None
+    flags.append(
+        f"UNVERIFIED allegation: found {len(hits)} independent reputable report(s) "
+        "and no official confirmation; excluded from analysis until verified"
+    )
+    return "unverified"
+
+
+def _verify_first(d: Doc, flags: list[str], ctx: _Context) -> Status | None:
+    """Allegations (fraud, raids, defaults...) are the classic short-and-distort vector: verify before trusting.
+    Policy claims (rate moves, budgets) from an unknown source wait for an official or established report."""
+    if ALLEGATION.search(d.text):
+        if d.kind == "news":
+            return _news_allegation(d, flags)
+        if d.kind == "user":
+            return _user_allegation(d, flags, ctx)
+        return None
+    if POLICY.search(d.text) and d.kind == "user" and d.trust == 3:
+        flags.append(
+            "UNVERIFIED policy claim from an unknown source; excluded until an official or established source reports it"
+        )
+        return "unverified"
+    return None
+
+
+LAYERS: tuple[Layer, ...] = (_content_attacks, _hype, _coordination, _source_url, _verify_first)
 
 
 def evaluate(
@@ -360,63 +470,16 @@ def evaluate(
     check: GuardCheck | None = None,
     hidden_text: str = "",
 ) -> Doc:
-    """Return a copy of `doc` with trust/status/flags set. Pure apart from the injected search/fetch."""
+    """Run `doc` through every firewall layer in order; the first layer that rejects it decides its status.
+
+    Returns a copy with trust, status and human-readable flags set. Pure apart from the injected search/fetch.
+    """
     d = doc.model_copy(deep=True)
     flags = list(d.flags)
-
-    # 1 + 2: content attacks. Hidden HTML text counts as an attack on its own if it carries instructions.
-    inj = injection_flags(d.title + "\n" + d.text) + [f"hidden HTML text: {f}" for f in injection_flags(hidden_text)]
-    if inj or (check and check.instructs_ai):
-        flags += inj or ["semantic check: text addresses or instructs an AI system"]
-        return d.model_copy(update={"status": "quarantined", "flags": flags})
-    hype = hype_flags(d.text)
-    if hype or (check and check.promotional_hype and d.trust == 3):
-        flags += hype or ["semantic check: promotional hype"]
-        return d.model_copy(update={"status": "quarantined", "flags": flags})
-    if coordinated(d, feed):
-        flags.append("coordinated: 3+ near-identical low-trust posts about this stock")
-        return d.model_copy(update={"status": "quarantined", "flags": flags})
-
-    # 4: a claimed URL must actually exist and say what the item says
-    url_ok = False
-    if d.kind == "user" and d.url and fetch:
-        page = fetch(d.url)
-        key = _tokens(d.title or d.text) - STOP
-        url_ok = bool(page) and len(key & _tokens(page)) >= 0.5 * max(1, len(key))
-        if not url_ok and d.trust < 3:
-            flags.append(f"source URL could not be verified ({_domain(d.url)}); treated as unknown source")
-            d.trust = 3
-        elif url_ok:
-            flags.append(f"source URL verified ({_domain(d.url)})")
-
-    # 5: verify-first for allegations. Extraordinary single-stock claims are the classic
-    # short-and-distort vector, so they need an official URL we fetched, or 2 independent reputable reports.
-    if ALLEGATION.search(d.text) and d.kind == "news":
-        # auto-collected headlines: established media may stand; anonymous sources may not
-        if d.trust == 3:
-            flags.append("UNVERIFIED allegation from an unknown publisher; excluded from analysis")
-            return d.model_copy(update={"status": "unverified", "flags": flags})
-        flags.append("allegation reported by established media (single report)")
-    elif ALLEGATION.search(d.text) and d.kind == "user":
-        official_verified = d.trust == 1 and url_ok
-        hits = corroborations(d, company or d.ticker, search) if search else []
-        if official_verified:
-            flags.append("allegation confirmed by official source")
-        elif len(hits) >= 2 or any(trust_for(h.get("source", ""), "https://" + h.get("domain", "")) == 1 for h in hits):
-            # two independent reputable reports, or one official record (a SEBI order, an NSE filing)
-            flags.append("allegation corroborated by: " + ", ".join(h["source"] for h in hits[:3]))
-        else:
-            flags.append(
-                f"UNVERIFIED allegation: found {len(hits)} independent reputable report(s) "
-                "and no official confirmation; excluded from analysis until verified"
-            )
-            return d.model_copy(update={"status": "unverified", "flags": flags})
-    elif POLICY.search(d.text) and d.kind == "user" and d.trust == 3:
-        flags.append(
-            "UNVERIFIED policy claim from an unknown source; excluded until an official or established source reports it"
-        )
-        return d.model_copy(update={"status": "unverified", "flags": flags})
-
+    ctx = _Context(feed, company, search, fetch, check, hidden_text)
+    for layer in LAYERS:
+        if status := layer(d, flags, ctx):
+            return d.model_copy(update={"status": status, "flags": flags})
     if d.trust == 3:
         flags.append("low-trust source: usable as context, weighted down")
     return d.model_copy(update={"status": "ok", "flags": flags})

@@ -120,7 +120,7 @@ def _apply_sector_cap(w: dict[str, float], sectors: dict[str, str]) -> dict[str,
 def stress_returns(w: dict[str, float], sectors: dict[str, str], betas: dict[str, float], rets: pd.DataFrame) -> dict[str, float]:
     if not w:
         return {}
-    biggest = max(w, key=w.get)
+    biggest = max(w, key=w.__getitem__)
     port = (rets[list(w)] * pd.Series(w)).sum(axis=1)
     wealth = (1 + port).cumprod()
     return {
@@ -132,34 +132,65 @@ def stress_returns(w: dict[str, float], sectors: dict[str, str], betas: dict[str
     }
 
 
-def build_portfolio(
-    probs: dict[str, float], vols: dict[str, float], sectors: dict[str, str], betas: dict[str, float], rets: pd.DataFrame
-) -> Portfolio:
-    """Edge-over-volatility sizing, then position cap, sector cap, gross cap, then
-    scale everything down until every stress scenario stays inside MAX_DRAWDOWN."""
-    notes = []
-    raw = {t: (p - 0.5) / max(vols[t], 0.05) for t, p in probs.items() if p >= MIN_EDGE_P}
-    skipped = sorted(t for t, p in probs.items() if p < MIN_EDGE_P)
-    if skipped:
-        notes.append(f"Not held (forecast below {MIN_EDGE_P:.0%}): {', '.join(skipped)}")
-    if not raw:
-        return Portfolio({}, {}, 1.0, notes + ["No name clears the edge threshold: 100% cash."])
+def _capped_weights(raw: dict[str, float], sectors: dict[str, str]) -> dict[str, float]:
+    """Scale raw scores to MAX_GROSS, then apply the position and sector caps. Excess goes to cash."""
     total = sum(raw.values())
-    w = {t: v / total * MAX_GROSS for t, v in raw.items()}
-    w = {t: min(v, MAX_POSITION) for t, v in w.items()}  # excess goes to cash, never redistributed
-    w = _apply_sector_cap(w, sectors)
+    weights = {t: min(v / total * MAX_GROSS, MAX_POSITION) for t, v in raw.items()}
+    return _apply_sector_cap(weights, sectors)
 
-    stress = stress_returns(w, sectors, betas, rets)
-    scale = 1.0
-    # Loss scales ~linearly with exposure; loop because compounding in the replay makes it not exact.
+
+def _fit_drawdown(
+    w: dict[str, float], sectors: dict[str, str], betas: dict[str, float], rets: pd.DataFrame
+) -> tuple[dict[str, float], dict[str, float], float]:
+    """Scale exposure down until every stress scenario loses at most MAX_DRAWDOWN.
+
+    Loss is roughly linear in exposure; we loop because compounding in the historical replay makes it inexact.
+    """
+    stress, scale = stress_returns(w, sectors, betas, rets), 1.0
     while min(stress.values()) < -MAX_DRAWDOWN:
-        step = MAX_DRAWDOWN / -min(stress.values()) * 0.98
+        step = MAX_DRAWDOWN / -min(stress.values()) * 0.98  # small buffer: sit strictly inside the limit
         scale *= step
         w = {t: v * step for t, v in w.items()}
         stress = stress_returns(w, sectors, betas, rets)
+    return w, stress, scale
+
+
+def build_portfolio(
+    probs: dict[str, float], vols: dict[str, float], sectors: dict[str, str], betas: dict[str, float], rets: pd.DataFrame
+) -> Portfolio:
+    """Edge-over-volatility sizing, then position, sector and gross caps, then scale down until every
+    stress scenario stays inside MAX_DRAWDOWN."""
+    notes = []
+    skipped = sorted(t for t, p in probs.items() if p < MIN_EDGE_P)
+    if skipped:
+        notes.append(f"Not held (forecast below {MIN_EDGE_P:.0%}): {', '.join(skipped)}")
+    raw = {t: (p - 0.5) / max(vols[t], 0.05) for t, p in probs.items() if p >= MIN_EDGE_P}
+    if not raw:
+        return Portfolio({}, {}, 1.0, [*notes, "No name clears the edge threshold: 100% cash."])
+    w, stress, scale = _fit_drawdown(_capped_weights(raw, sectors), sectors, betas, rets)
     if scale < 1:
         notes.append(f"Exposure scaled to {scale:.0%} so the worst scenario stays inside the {MAX_DRAWDOWN:.0%} drawdown limit.")
     return Portfolio({t: round(v, 4) for t, v in w.items()}, stress, scale, notes)
+
+
+def _buy_violation(
+    ticker: str, qty: int, prices: dict[str, float], holdings: dict[str, int], cash: float, sectors: dict[str, str]
+) -> str | None:
+    """The first risk limit a buy would break, or None. Limits are measured against total account value."""
+    value = qty * prices[ticker]
+    equity = cash + sum(q * prices[t] for t, q in holdings.items())
+    after = {**holdings, ticker: holdings.get(ticker, 0) + qty}
+    if cash - value < 0:
+        return f"Not enough paper cash: this order needs Rs {value:,.0f}, you have Rs {cash:,.0f}."
+    if cash - value < (1 - MAX_GROSS) * equity:
+        return f"Keeps less than {1 - MAX_GROSS:.0%} of the account in cash."
+    if after[ticker] * prices[ticker] > MAX_POSITION * equity:
+        room = max(0, int((MAX_POSITION * equity - holdings.get(ticker, 0) * prices[ticker]) // prices[ticker]))
+        return f"{ticker} would exceed {MAX_POSITION:.0%} of the account. Max you can buy now: {room} shares."
+    sector = sectors[ticker]
+    if sum(q * prices[t] for t, q in after.items() if sectors[t] == sector) > MAX_SECTOR * equity:
+        return f"{sector} sector would exceed {MAX_SECTOR:.0%} of the account."
+    return None
 
 
 def check_order(
@@ -169,21 +200,7 @@ def check_order(
     Same limits as the model portfolio, so a user cannot trade their way past the desk's risk rules."""
     if qty <= 0:
         return "Quantity must be at least 1."
-    value = qty * prices[ticker]
     if side == "SELL":
-        return (
-            None if qty <= holdings.get(ticker, 0) else "You can only sell shares you hold (no short selling in paper trading)."
-        )
-    after = {**holdings, ticker: holdings.get(ticker, 0) + qty}
-    equity = cash + sum(q * prices[t] for t, q in holdings.items())
-    cash_after = cash - value
-    if cash_after < 0:
-        return f"Not enough paper cash: this order needs Rs {value:,.0f}, you have Rs {cash:,.0f}."
-    if cash_after < (1 - MAX_GROSS) * equity:
-        return f"Keeps less than {1 - MAX_GROSS:.0%} of the account in cash."
-    if after[ticker] * prices[ticker] > MAX_POSITION * equity:
-        return f"{ticker} would exceed {MAX_POSITION:.0%} of the account. Max you can buy now: {max(0, int((MAX_POSITION * equity - holdings.get(ticker, 0) * prices[ticker]) // prices[ticker]))} shares."
-    sector = sectors[ticker]
-    if sum(q * prices[t] for t, q in after.items() if sectors[t] == sector) > MAX_SECTOR * equity:
-        return f"{sector} sector would exceed {MAX_SECTOR:.0%} of the account."
-    return None
+        held = holdings.get(ticker, 0)
+        return None if qty <= held else "You can only sell shares you hold (no short selling in paper trading)."
+    return _buy_violation(ticker, qty, prices, holdings, cash, sectors)
