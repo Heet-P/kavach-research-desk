@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kavach Research Desk</title>
+  <meta name="description" content="An AI research desk for Indian stocks that cites every claim and refuses rumours and manipulation.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Devanagari:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 4 7v8c0 7 5 13 12 15 7-2 12-8 12-15V7z' fill='%2317204A'/%3E%3C/svg%3E">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 4 7v8c0 7 5 13 12 15 7-2 12-8 12-15V7z"/><path class="tick" d="m11 16 4 4 7-8"/></svg>
+      <span>Kavach</span>
+    </div>
+    <nav class="views" aria-label="Views">
+      <button class="view" data-view="desk" aria-current="page">Desk</button>
+      <button class="view" data-view="portfolio">Paper portfolio</button>
+      <button class="view" data-view="drill">Shock drill</button>
+      <button class="view" data-view="method">How it works</button>
+    </nav>
+    <div class="meter" id="meter" aria-live="polite"></div>
+  </header>
+  <p class="disclaimer" id="disclaimer">Educational research, not investment advice. Paper trades only.</p>
+
+  <main id="main">
+    <section class="layout" data-panel="desk">
+      <aside class="rail" aria-label="Stocks">
+        <h2 class="rail-title">Watchlist</h2>
+        <ol id="rail" class="rail-list"></ol>
+      </aside>
+
+      <div class="desk" id="desk" aria-live="polite"></div>
+
+      <aside class="feed" aria-label="Live feed and firewall">
+        <h2>Live feed</h2>
+        <p class="hint">Add news, a rumour or a document. The firewall checks it before any agent can read it.</p>
+        <form id="add" class="add">
+          <label>Applies to <select name="ticker" id="add-ticker"></select></label>
+          <label>Headline <input name="title" maxlength="300" autocomplete="off"></label>
+          <label>Text <textarea name="text" rows="3" maxlength="20000"></textarea></label>
+          <div class="pair">
+            <label>Source <input name="source" maxlength="120" placeholder="RBI, Reuters, @someone"></label>
+            <label>URL <input name="url" type="url" maxlength="500" placeholder="optional"></label>
+          </div>
+          <label class="file">Or upload a document <input name="file" type="file" accept=".txt,.md,.html,.htm,.pdf"></label>
+          <button class="btn" type="submit">Add to feed</button>
+          <p class="form-msg" id="add-msg" role="status"></p>
+        </form>
+        <ul id="feed" class="feed-list"></ul>
+      </aside>
+    </section>
+
+    <section class="page" data-panel="portfolio" hidden></section>
+    <section class="page" data-panel="drill" hidden></section>
+    <section class="page prose" data-panel="method" hidden>
+      <h1>How Kavach decides</h1>
+      <p>Most AI research fails because the model is trusted to be honest. Kavach checks it in code at every step.</p>
+      <ol class="steps">
+        <li><strong>Collect.</strong> Prices, returns, volatility and fundamentals are computed in code from NSE data and written as sentences an agent can quote. News comes from Yahoo Finance and Google News.</li>
+        <li><strong>Firewall.</strong> Hidden instructions, invisible characters and hype are quarantined. Allegations such as fraud need an official source or two independent reputable reports found by a live search. A claimed URL is fetched and compared.</li>
+        <li><strong>Debate.</strong> Bull, Bear and Skeptic argue for two rounds on Gemini Flash. Every claim must quote its source.</li>
+        <li><strong>Verify.</strong> Code checks each quote exists in the cited document and that every number in the claim appears in the quote. Claims that fail are struck out and never reach the next round.</li>
+        <li><strong>Judge.</strong> Gemini Pro weighs the verified debate. It can move the historical base rate by a limited amount, and only with verified reasons. Forecasts stay between 10% and 90%.</li>
+        <li><strong>Size and stress.</strong> The paper portfolio caps each stock at 10%, each sector at 25%, keeps 10% cash and scales down until no stress scenario loses more than 15%.</li>
+        <li><strong>Explain.</strong> A plain-language summary in English and Hindi, read aloud on request, with promissory language filtered out.</li>
+      </ol>
+    </section>
+  </main>
+
+  <dialog id="source" aria-labelledby="source-title">
+    <form method="dialog" class="dialog-head">
+      <h2 id="source-title">Source</h2>
+      <button class="icon" aria-label="Close">✕</button>
+    </form>
+    <div id="source-body"></div>
+  </dialog>
+</body>
+</html>

@@ -16,7 +16,7 @@ class FakeLLM:
         self.prompts, self.adjustment, self.judge_quote = [], adjustment, judge_quote
         self._lock = threading.Lock()
 
-    def json(self, system, prompt, schema):
+    def json(self, system, prompt, schema, tier="fast"):
         with self._lock:
             self.prompts.append(system + prompt)
         good = Claim(statement="SBIN outperformed NIFTY 50 by about 3 points last month, rising 4.1%",

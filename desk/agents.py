@@ -16,7 +16,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Protocol, TypeVar
+from typing import Callable, Protocol, TypeVar
 
 from pydantic import BaseModel
 
@@ -32,7 +32,7 @@ DISCLAIMER = ("Educational research, not investment advice. Forecasts are probab
 
 
 class LLM(Protocol):
-    def json(self, system: str, prompt: str, schema: type[T]) -> T: ...
+    def json(self, system: str, prompt: str, schema: type[T], tier: str = "fast") -> T: ...
 
 
 RULES = """
@@ -100,25 +100,31 @@ class Analysis:
 
 
 def analyse(ticker: str, name: str, docs: list[Doc], p0: float, llm: LLM,
-            previous: Analysis | None = None, rounds: int = 2) -> Analysis:
+            previous: Analysis | None = None, rounds: int = 2,
+            emit: Callable[[dict], None] = lambda event: None) -> Analysis:
+    """Run the full desk. `emit` receives progress events so the UI can stream the debate live."""
     relevant = [d for d in docs if d.ticker in (ticker, "MACRO")]
     used = [d for d in relevant if d.status == "ok"]
     excluded = [d for d in relevant if d.status != "ok"]
     index = {d.id: d for d in relevant}  # include excluded so "cites quarantined doc" is reported precisely
     evidence = evidence_block(used)
+    emit({"type": "evidence", "used": len(used), "excluded": len(excluded)})
     rejected: list[tuple[str, Claim, str]] = []
     suspicious: set[str] = set()
 
-    def checked(role: str, arg: AgentArgument) -> AgentArgument:
+    def checked(role: str, rnd: int, arg: AgentArgument) -> AgentArgument:
         ok, bad = cite.split(arg.claims, index)
         rejected.extend((role, c, why) for c, why in bad)
         suspicious.update(arg.suspicious_docs)
+        emit({"type": "argument", "role": role, "round": rnd, "summary": arg.summary,
+              "claims": [c.model_dump() for c in ok],
+              "rejected": [{"statement": c.statement, "reason": why} for c, why in bad]})
         return arg.model_copy(update={"claims": ok})
 
-    def run(role: str, extra: str = "") -> AgentArgument:
+    def run(role: str, extra: str = "", rnd: int = 1) -> AgentArgument:
         system = f"You are {ROLES[role].format(name=name, t=ticker)}\n{RULES}"
         prompt = f"EVIDENCE:\n{evidence}\n{extra}\nReturn 3-6 claims."
-        return checked(role, llm.json(system, prompt, AgentArgument))
+        return checked(role, rnd, llm.json(system, prompt, AgentArgument))
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         debate = {r: [a] for r, a in zip(ROLES, pool.map(run, ROLES))}
@@ -127,7 +133,7 @@ def analyse(ticker: str, name: str, docs: list[Doc], p0: float, llm: LLM,
                 others = "\n".join(f"{o.upper()} argued: {debate[o][0].summary}\n{_claims_text(debate[o][0].claims)}"
                                    for o in ROLES if o != role)
                 return run(role, f"\nROUND 2. The other analysts said (claims below already passed verification):\n{others}\n"
-                                 "Rebut their weakest points with evidence and concede the valid ones.")
+                                 "Rebut their weakest points with evidence and concede the valid ones.", rnd=2)
             for r, a in zip(ROLES, pool.map(rebut, ROLES)):
                 debate[r].append(a)
 
@@ -141,7 +147,8 @@ def analyse(ticker: str, name: str, docs: list[Doc], p0: float, llm: LLM,
                     f"QUANT BASE RATE: historically {ticker} beat NIFTY 50 in {p0:.0%} of 20-day windows (shrunk toward 50%). "
                     f"Your `adjustment` is a log-odds shift from this base rate in [-0.8, 0.8]; positive = more likely to outperform. "
                     f"Use 0 if the evidence is mixed or weak. Calibrate: most well-evidenced views move 0.1-0.4.{prev}")
-    verdict = llm.json(judge_sys, judge_prompt, Verdict)
+    emit({"type": "judge"})
+    verdict = llm.json(judge_sys, judge_prompt, Verdict, tier="smart")  # the call where reasoning quality matters most
     reasons, bad_r = cite.split(verdict.reasons, index)
     risks, bad_k = cite.split(verdict.risks, index)
     rejected.extend(("judge", c, why) for c, why in bad_r + bad_k)
@@ -149,6 +156,7 @@ def analyse(ticker: str, name: str, docs: list[Doc], p0: float, llm: LLM,
     thesis, hits = guardrail(verdict.thesis)
     verdict = verdict.model_copy(update={"reasons": reasons, "risks": risks, "adjustment": adjustment, "thesis": thesis})
     p = quant.final_probability(p0, adjustment)
+    emit({"type": "explainer"})
 
     ignored = "\n".join(
         f"- {'UNVERIFIED: ' + d.title[:120] if d.status == 'unverified' else 'A suspicious item'} -> {d.flags[-1] if d.flags else d.status}"

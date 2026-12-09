@@ -1,0 +1,7 @@
+.git
+.env
+tests
+.pytest_cache
+.playwright-mcp
+__pycache__
+*.pdf

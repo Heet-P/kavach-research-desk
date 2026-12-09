@@ -20,7 +20,7 @@ Most AI research tools fail because the model is trusted to be honest. Kavach ch
 | **04 Cites everything** | Each claim carries `(doc_id, verbatim quote)`. A **code verifier** checks that the doc exists and passed the firewall, that the quote really appears in it (fuzzy ≥ 90%), and that **every number in the claim appears in the quote**. Failing claims are dropped, counted as "hallucinations blocked" and shown. Dropped claims never reach the next debate round or the Judge. | `desk/cite.py` |
 | **05 Rejects manipulation** | A 6-layer firewall, covered below. | `desk/guard.py` |
 | **06 Manages risk** | Positions are sized by edge ÷ volatility, with ≤10% per position, ≤25% per sector and ≥10% cash. **Five stress tests** run: market −10% (beta-scaled), a +50 bp RBI hike (sector shocks), the largest holding −30%, a replay of the worst 20-day window, and a replay of the 2-year max drawdown. Exposure is scaled down until **every scenario loses ≤ 15%**. | `desk/quant.py` |
-| **07 Explains simply** | Plain-language explainer, **Hindi**, glossary, and **voice** through the browser's speech engine (no extra API). | `app.py` |
+| **07 Explains simply** | Plain-language explainer, **Hindi**, glossary, and **voice** through the browser's speech engine (no extra API). The debate **streams live**: claims appear as the agents write them, citations open the source with the quoted passage highlighted, and blocked claims are shown struck through with the reason. | `web/` |
 | **08 Guardrails** | The disclaimer is shown on every screen. A regex filter strips promissory language ("guaranteed", "risk-free", "you should buy"). Trading is paper only. | `desk/agents.py` |
 
 ### The manipulation firewall (`desk/guard.py`)
@@ -82,10 +82,21 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 | `desk/cite.py` | Citation and number verifier | **no** |
 | `desk/quant.py` | Base rate, calibration, sizing, limits, stress tests | **no** |
 | `desk/agents.py` | Debate, Judge, Explainer, guardrail filter | yes |
-| `desk/llm.py` | Gemini client: structured output, back-off on 429/5xx, token metering | – |
-| `app.py` | Streamlit UI | – |
+| `desk/llm.py` | Gemini client: structured output, model discovery, back-off on 429/5xx, Pro→Flash degradation, token metering | – |
+| `server.py` | FastAPI: per-session state, SSE debate stream, input validation, CSP and security headers | – |
+| `web/` | Framework-free frontend: no build step, untrusted text only ever set via `textContent` | – |
 
-**Engineering and cost:** 8 LLM calls per stock (3 agents × 2 rounds, Judge, Explainer) on a Flash-class model. Round-1 agents run in parallel. Market data is cached for 15 minutes. The universe is a fixed 12 stocks. A live **cost meter** (calls and tokens) sits in the sidebar.
+**Engineering and cost:**
+- **Right model for each job:** the newest **Gemini Flash** handles the 6 debate calls, the Explainer and the firewall check, which are cheap and run in parallel. The newest **Gemini Pro** handles the Judge, the one call where reasoning quality decides the forecast. Model IDs are discovered from the API at startup.
+- 8 LLM calls per stock. Each round's three agents run in parallel. Market data is cached for 15 minutes. At most 4 analyses run at once to protect the quota.
+- A live **cost meter** (calls and tokens) sits in the header.
+
+### Security
+- **Untrusted text:** quarantined text never reaches a model. The frontend never uses `innerHTML` for data. A strict **Content-Security-Policy** (`script-src 'self'`, no inline styles or scripts) is set, along with `nosniff` and `no-referrer`.
+- **SSRF:** user-supplied URLs are fetched only if every resolved IP is public. Localhost, private ranges and cloud metadata are blocked, and every redirect hop is re-checked.
+- **Input limits:** inputs are validated at the boundary (ticker allow-list, length limits, a session-ID pattern). Uploads are capped at 5 MB and must be `.txt`, `.md`, `.html` or `.pdf`.
+- **Isolation:** each browser session has its own feed and history, so concurrent judges never see each other's items. Sessions are evicted least-recently-used.
+- **Secrets:** the API key is read from the environment only and is never sent to the browser. The container runs as a non-root user.
 
 ---
 
@@ -93,11 +104,12 @@ Live data (yfinance · Google News RSS)   Judge-added items (text / URL / file)
 
 ```bash
 pip install -r requirements.txt
-cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # add your free Gemini key
-streamlit run app.py
-python -m pytest -q                                          # 31 tests, no network or key needed
+export GEMINI_API_KEY=...          # free key: https://aistudio.google.com/apikey
+uvicorn server:app --port 8080     # open http://localhost:8080
+python -m pytest -q                # 41 tests, no network or key needed
 ```
-Without a key, the firewall, drill, data and portfolio (quant prior) all still work. You can also paste a key in the sidebar.
+Or use Docker: `docker build -t kavach . && docker run -p 8080:8080 -e GEMINI_API_KEY=... kavach`.
+Without a key, the firewall, drill, live data and portfolio (on base rates) all still work. API docs are at `/api/docs`.
 
 ## Tests
 `tests/` covers all three Market Shock scenarios, hidden HTML and zero-width injection, coordinated hype, independent corroboration, URL-over-name trust, fabricated quotes and hallucinated numbers, the rule that hallucinations never reach later rounds, the rule that the Judge can't move the probability without verified evidence, every portfolio limit including forced de-risking, and the promissory-language filter. The LLM is mocked, so tests are deterministic.
@@ -112,9 +124,9 @@ Without a key, the firewall, drill, data and portfolio (quant prior) all still w
 Every claim in the app links to the exact document, publisher, trust tier, date and passage it came from.
 
 ## Models and tools used (disclosure)
-- **LLM:** Google **Gemini** (`gemini-3.5-flash` by default, configurable through `GEMINI_MODEL`) via the `google-genai` SDK, for agents, Judge, Explainer and the semantic firewall check.
+- **LLM:** Google **Gemini** via the `google-genai` SDK. The newest **Gemini Pro** is the Judge. The newest **Gemini Flash** runs the Bull, Bear and Skeptic agents, the Explainer and the semantic firewall check. Model IDs are discovered automatically and can be overridden with `GEMINI_JUDGE_MODEL` and `GEMINI_MODEL`.
 - **AI coding assistant:** this project was built with **Claude Code (Anthropic)** as a pair-programming assistant, as permitted by the hackathon rules.
-- **Libraries:** Streamlit, yfinance, pandas, numpy, pydantic, pypdf, pytest.
+- **Libraries:** FastAPI, uvicorn, yfinance, pandas, numpy, pydantic, pypdf, pytest. The frontend uses no framework. Fonts are IBM Plex Sans and IBM Plex Sans Devanagari (Google Fonts).
 
 ## Limitations (honest)
 - The rate-shock sector sensitivities are documented assumptions, not fitted values. The next step would be regressing on past MPC surprise days.

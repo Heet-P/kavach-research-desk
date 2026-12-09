@@ -15,8 +15,11 @@ the user with the reason but are excluded from evidence.
 from __future__ import annotations
 
 import html
+import ipaddress
 import re
+import socket
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -185,13 +188,38 @@ POLICY = re.compile(r"\b(repo rate|reverse repo|rate (hike|cut)|hikes?|cuts?|bas
                     r"mpc|crr|slr|inflation|cpi|gdp|budget|tariff|tax)\b", re.I)
 
 
+def public_url(url: str) -> bool:
+    """SSRF guard: only http(s) URLs whose host resolves exclusively to public internet addresses.
+    Blocks localhost, private ranges and cloud metadata (169.254.169.254) on the server."""
+    parts = urllib.parse.urlparse(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+    except (OSError, UnicodeError):
+        return False
+    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Re-check every redirect hop so a public URL can't bounce us to an internal one."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_url(newurl):
+            raise urllib.error.URLError("redirect to non-public address blocked")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_SafeRedirect)
+
+
 def fetch_text(url: str, timeout: float = 6) -> str:
-    """Plain text of a URL, or "" on any failure. Only visible HTML text is returned."""
-    if not url.startswith(("http://", "https://")):
+    """Visible text of a public URL, or "" on any failure (never raises)."""
+    if not public_url(url):
         return ""
     try:
-        raw = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
-                                     timeout=timeout).read(2_000_000).decode("utf-8", "ignore")
+        raw = _opener.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
+                           timeout=timeout).read(2_000_000).decode("utf-8", "ignore")
     except (OSError, ValueError):
         return ""
     return html_to_text(raw)[0]

@@ -1,9 +1,0 @@
-[theme]
-primaryColor = "#0E7C66"
-baseRadius = "8px"
-
-[server]
-headless = true
-
-[browser]
-gatherUsageStats = false
