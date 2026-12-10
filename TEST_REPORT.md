@@ -15,7 +15,7 @@ All results below were measured, not estimated. CI re-runs the automated parts o
 | `tests/test_llm.py` | 5 | 429/503 retried, a retired Judge model falls back permanently, non-retryable errors surface, the daily call budget is enforced, newest-model discovery |
 | `tests/test_agents.py` | 5 | On a re-run the Judge gets an exact list of new evidence. Hallucinated claims never reach round 2 or the Judge, quarantined text never enters any prompt, the Judge can't move the probability without verified reasons, the guardrail strips promissory language |
 
-The suite is offline and needs no API key: market data, feeds and the LLM are stubbed in tests.
+The suite needs no API key: market data, feeds and the LLM are stubbed in tests. The browser tests fetch two pinned third-party scripts from jsDelivr (the chart library, checked by SRI, and axe-core, checked by SHA-256), so no third-party code is committed to the repo.
 
 ```
 desk/agents.py 100% · desk/models.py 100% · server.py 99% · desk/cite.py 98% · api/trading.py 98% · desk/quant.py 97%

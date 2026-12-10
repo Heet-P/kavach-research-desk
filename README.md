@@ -169,7 +169,7 @@ Every claim in the app links to the exact document, publisher, trust tier, date 
 ## Models and tools used (disclosure)
 - **LLM:** Google **Gemini** via the `google-genai` SDK. **Gemini 3.8 Flash** (`gemini-3.8-flash`) runs the Bull, Bear and Skeptic agents, the Judge, the Explainer and the semantic firewall check. The newest model is discovered automatically. Override with `GEMINI_MODEL`, or give the Judge a stronger model with `GEMINI_JUDGE_MODEL`.
 - **AI coding assistant:** this project was built with **Claude Code (Anthropic)** as a pair-programming assistant, as permitted by the hackathon rules. Details: [AI_DISCLOSURE.md](AI_DISCLOSURE.md). Demo walkthrough: [DEMO_SCRIPT.md](DEMO_SCRIPT.md).
-- **Charts:** [TradingView Lightweight Charts](https://github.com/tradingview/lightweight-charts) v4.2.3 (Apache-2.0), served locally.
+- **Charts:** [TradingView Lightweight Charts](https://github.com/tradingview/lightweight-charts) v4.2.3 (Apache-2.0), loaded from jsDelivr pinned with a Subresource Integrity hash. No third-party code is committed to the repo; the test suite fetches axe-core the same way, with its hash checked.
 - **Libraries:** FastAPI, uvicorn, yfinance, pandas, numpy, pydantic, pypdf, pytest. The frontend uses no framework. Fonts are IBM Plex Sans and IBM Plex Sans Devanagari (Google Fonts).
 
 ## Limitations (honest)

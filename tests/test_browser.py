@@ -5,9 +5,11 @@ prompt-injection path through the actual UI. Skipped automatically if Chromium i
 (`python -m playwright install chromium`).
 """
 
+import hashlib
 import socket
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -21,8 +23,23 @@ from desk import data, guard
 from tests.test_agents import MKT, FakeLLM
 
 pw = pytest.importorskip("playwright.sync_api")
-AXE = (Path(__file__).parent / "vendor" / "axe.min.js").read_text(encoding="utf-8")
 WCAG = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]
+AXE_URL = "https://cdn.jsdelivr.net/npm/axe-core@4.10.2/axe.min.js"
+AXE_SHA256 = "b511cd9dec01c76f4b2ad1723b66b6db37d4c2eb4ed199076e1829d9ee7b75e3"  # pinned: a changed file fails loudly
+AXE_CACHE = Path(__file__).resolve().parents[1] / ".pytest_cache" / "axe-core-4.10.2.min.js"
+
+
+def _axe() -> str:
+    """axe-core, downloaded once, verified against its pinned hash, then cached (no third-party code in the repo)."""
+    if not AXE_CACHE.exists():
+        try:
+            raw = urllib.request.urlopen(AXE_URL, timeout=30).read()
+        except OSError as exc:
+            pytest.skip(f"axe-core unavailable offline: {exc}")
+        assert hashlib.sha256(raw).hexdigest() == AXE_SHA256, "axe-core download does not match the pinned hash"
+        AXE_CACHE.parent.mkdir(exist_ok=True)
+        AXE_CACHE.write_bytes(raw)
+    return AXE_CACHE.read_text(encoding="utf-8")
 
 
 def _offline_server(mp: pytest.MonkeyPatch) -> None:
@@ -92,7 +109,7 @@ def page(browser, base_url):
 
 
 def audit(pg) -> None:
-    pg.add_script_tag(content=AXE)
+    pg.add_script_tag(content=_axe())
     result = pg.evaluate("async (tags) => await axe.run(document, {runOnly: {type: 'tag', values: tags}})", WCAG)
     problems = [
         f"{v['id']} ({v['impact']}): {v['help']} -> {[(n['target'], n['any'][0]['message'][:140] if n['any'] else '') for n in v['nodes'][:3]]}"

@@ -40,7 +40,7 @@ MAX_BODY = 6_000_000  # 5 MB upload limit plus multipart overhead
 # The chart library injects one fixed <style> block (allowed by its exact hash, nothing else can be) and positions
 # its canvases with inline style attributes. Scripts are 'self'-only: no inline or third-party script can run.
 CSP = (
-    "default-src 'self'; script-src 'self'; "
+    "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
     "style-src 'self' https://fonts.googleapis.com 'sha256-3pRED1tOXas1FXFoPb9TGCjmYe9XQsmO9OV23khV2nY='; "
     "style-src-attr 'unsafe-inline'; "
     "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
